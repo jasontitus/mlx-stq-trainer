@@ -636,6 +636,9 @@ class LoopSFT:
         rec["gate_budget"] = budget
         for e in rec["entry"].values():
             e["gs_budget_frac"] = e["gs_mean_abs"] / budget if budget > 0 else None
+        sc = m.stem_cache_stats() if hasattr(m, "stem_cache_stats") else None
+        if sc and sc.get("budget_gb", 0.0) > 0.0:
+            rec["stem_cache"] = sc
         return rec
 
     # ---- checkpoints

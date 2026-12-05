@@ -31,6 +31,7 @@ with back-propagation through passes: d s_{p-1} comes from Entry_p's VJP, d anch
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 import math
 import os
@@ -654,6 +655,141 @@ def _add(a, b):
     return a + b
 
 
+# ---------------------------------------------------------------------------------------------------------------- stem cache
+def _stem_cache_gb_default() -> float:
+    raw = os.environ.get("EXL3_STEM_CACHE_GB")
+    if raw is None or not raw.strip():
+        return 0.0
+    val = float(raw)
+    if val < 0.0:
+        raise ValueError(f"EXL3_STEM_CACHE_GB must be >= 0, got {val}")
+    return val
+
+
+def _mx_to_host(x: mx.array):
+    """Copy an mx.array into a bit-exact CPU numpy buffer (retains zero Metal GPU memory)."""
+    if x.dtype == mx.bfloat16:
+        return ("bf16", np.array(x.view(mx.uint16), dtype=np.uint16, copy=True))
+    return (x.dtype, np.array(x, copy=True))
+
+
+def _host_to_mx(item) -> mx.array:
+    tag, arr = item
+    if tag == "bf16":
+        return mx.array(arr).view(mx.bfloat16)
+    return mx.array(arr, dtype=tag)
+
+
+def _host_nbytes(item) -> int:
+    return 0 if item is None else int(item[1].nbytes)
+
+
+def _stem_rec_bytes(rec: dict) -> int:
+    return sum(_host_nbytes(v) for v in rec.values())
+
+
+class StemHostCache:
+    """Bit-exact host-RAM LRU cache for invariant stem-mode frozen outputs per row:
+    post-spec state (shared_kv, index_keys, candidates), prelude output (anchor_h, anchor_pre, sel0),
+    pass-0 frozen core output (s0_h, s0_pre, sel_p0), and optional frozen teacher coda (teacher_h, teacher_pre).
+    Stores plain CPU numpy arrays (uint16 bit-views for bf16) so cached rows consume zero MLX/Metal GPU budget."""
+
+    def __init__(self, budget_gb: float = 0.0):
+        self.budget_bytes = max(0, int(float(budget_gb) * 1e9))
+        self._od: OrderedDict = OrderedDict()
+        self._bytes = 0
+        self.hits = 0
+        self.misses = 0
+        self.teacher_hits = 0
+        self.teacher_misses = 0
+        self.evictions = 0
+
+    @property
+    def enabled(self) -> bool:
+        return self.budget_bytes > 0
+
+    def clear(self):
+        self._od.clear()
+        self._bytes = 0
+
+    def set_budget_gb(self, budget_gb: float):
+        if float(budget_gb) < 0.0:
+            raise ValueError(f"stem cache budget_gb must be >= 0, got {budget_gb}")
+        self.budget_bytes = int(float(budget_gb) * 1e9)
+        if self.budget_bytes <= 0:
+            self.clear()
+        else:
+            self._evict()
+
+    def _evict(self, protect=None):
+        while self._bytes > self.budget_bytes and self._od:
+            evicted = False
+            for k in list(self._od):
+                if k == protect:
+                    continue
+                rec = self._od.pop(k)
+                self._bytes -= _stem_rec_bytes(rec)
+                self.evictions += 1
+                evicted = True
+                break
+            if not evicted:
+                break
+
+    def get(self, key):
+        rec = self._od.get(key)
+        if rec is not None:
+            self._od.move_to_end(key)
+        return rec
+
+    def put(self, key, rec: dict) -> bool:
+        if self.budget_bytes <= 0:
+            return False
+        nb = _stem_rec_bytes(rec)
+        if nb > self.budget_bytes:
+            return False
+        old = self._od.pop(key, None)
+        if old is not None:
+            self._bytes -= _stem_rec_bytes(old)
+        self._od[key] = rec
+        self._bytes += nb
+        self._evict(protect=key)
+        return True
+
+    def attach_teacher(self, key, teacher_h, teacher_pre) -> bool:
+        rec = self._od.get(key)
+        if rec is None:
+            return False
+        add = _host_nbytes(teacher_h) + _host_nbytes(teacher_pre)
+        cur = _stem_rec_bytes(rec)
+        if cur + add > self.budget_bytes:
+            return False
+        old_add = _host_nbytes(rec.get("teacher_h")) + _host_nbytes(rec.get("teacher_pre"))
+        rec["teacher_h"] = teacher_h
+        rec["teacher_pre"] = teacher_pre
+        self._bytes += add - old_add
+        self._od.move_to_end(key)
+        self._evict(protect=key)
+        return True
+
+    def stats(self) -> dict:
+        return {
+            "budget_gb": self.budget_bytes / 1e9,
+            "used_gb": self._bytes / 1e9,
+            "entries": len(self._od),
+            "hits": self.hits,
+            "misses": self.misses,
+            "teacher_hits": self.teacher_hits,
+            "teacher_misses": self.teacher_misses,
+            "evictions": self.evictions,
+        }
+
+
+def _stem_row_key(row):
+    ent = row["entry"]
+    ek = str(ent) if isinstance(ent, Path) else ent
+    return (ek, len(row["input_ids"]) - 1)
+
+
 # ---------------------------------------------------------------------------------------------------------------- model
 class LoopModel(T.Model):
     """stqtrain.Model with the looped core. self.loop holds the loop parameters; self.passes is the forward depth (the
@@ -677,6 +813,22 @@ class LoopModel(T.Model):
         # eval-only LoopCD-Hidden (loop_cd): forward-only chains (keep=False) at passes >= 2; omega 0 = the plain loop
         self.loop_cd_omega = 0.0
         self.loop_cd_ref = "prev"
+        self._stem_cache = StemHostCache(_stem_cache_gb_default())
+
+    def set_stem_cache_gb(self, gb: float):
+        """Enable/resize/disable the bit-exact host-RAM LRU cache for invariant stem-mode frozen layers."""
+        self._stem_cache.set_budget_gb(gb)
+        return self
+
+    def clear_stem_cache(self):
+        self._stem_cache.clear()
+        return self
+
+    def stem_cache_stats(self) -> dict:
+        return self._stem_cache.stats()
+
+    def _can_use_stem_cache(self, comp) -> bool:
+        return bool(self.stem and (not self.control) and comp is None and self._stem_cache.enabled)
 
     @classmethod
     def from_parts(cls, spec, *, cfg, layers, weights, head, norm, load_row, boundary=20, spec_layers=(),
@@ -732,9 +884,146 @@ class LoopModel(T.Model):
         if (self.passes > 1 or self.control) and self.loop is None:  # else one pass reads no loop parameter
             raise ValueError("passes > 1 needs set_loop(params)")
 
+    # ---- stem host-RAM cache resolution
+    def _run_frozen_stack(self, layers, hs, pres, state, scale):
+        for L in layers:
+            layer = Layer(self.weights[L], scale, keep_ffn_side=False, keep_attn_side=False)
+            hs, pres, _ = layer.forward(hs, pres, {}, state)
+        return hs, pres
+
+    def _resolve_stem_batch(self, rows, scale, *, need_teacher=False):
+        """Resolve invariant stem-mode frozen prefix (state, anchor, sel0, s0, sel_p0, optional teacher)
+        for `rows` using self._stem_cache. Handles full hits, partial hit/miss batches, duplicate rows,
+        lazy teacher coda upgrades, and rows exceeding the cache budget."""
+        cache = self._stem_cache
+        keys = [_stem_row_key(r) for r in rows]
+        resolved = {}
+
+        stem_miss_keys, stem_miss_rows = [], []
+        teacher_miss_keys = []
+        seen_stem_miss, seen_teacher_miss = set(), set()
+
+        for r, k in zip(rows, keys):
+            rec = cache.get(k)
+            if rec is None:
+                cache.misses += 1
+                if need_teacher:
+                    cache.teacher_misses += 1
+                if k not in seen_stem_miss:
+                    seen_stem_miss.add(k)
+                    stem_miss_keys.append(k)
+                    stem_miss_rows.append(r)
+            else:
+                cache.hits += 1
+                if k not in resolved:
+                    resolved[k] = {
+                        "shared_kv": _host_to_mx(rec["shared_kv"]),
+                        "index_keys": _host_to_mx(rec["index_keys"]),
+                        "candidates": _host_to_mx(rec["candidates"]),
+                        "anchor_h": _host_to_mx(rec["anchor_h"]),
+                        "anchor_pre": _host_to_mx(rec["anchor_pre"]),
+                        "sel0": _host_to_mx(rec["sel0"]),
+                        "s0_h": _host_to_mx(rec["s0_h"]),
+                        "s0_pre": _host_to_mx(rec["s0_pre"]),
+                        "sel_p0": _host_to_mx(rec["sel_p0"]),
+                        "teacher_h": _host_to_mx(rec["teacher_h"]) if rec["teacher_h"] is not None else None,
+                        "teacher_pre": _host_to_mx(rec["teacher_pre"]) if rec["teacher_pre"] is not None else None,
+                    }
+                if need_teacher:
+                    if resolved[k]["teacher_h"] is not None:
+                        cache.teacher_hits += 1
+                    else:
+                        cache.teacher_misses += 1
+                        if k not in seen_teacher_miss:
+                            seen_teacher_miss.add(k)
+                            teacher_miss_keys.append(k)
+
+        if stem_miss_rows:
+            hs, pres, st = self._load_rows(stem_miss_rows, None)
+            hs, pres = self._run_frozen_stack(self.prelude, hs, pres, st, scale)
+            anc_h, anc_p, sel0 = hs, pres, list(st["selected"])
+            st["selected"] = list(sel0)
+            s0_h, s0_p = self._run_frozen_stack(self.core, anc_h, anc_p, st, scale)
+            sel_p0 = list(st["selected"])
+            if need_teacher:
+                st["selected"] = list(sel_p0)
+                th, tp = self._run_frozen_stack(self.coda, s0_h, s0_p, st, scale)
+                mx.eval(*st["shared_kv"], *st["index_keys"], *st["candidates"],
+                        *anc_h, *anc_p, *sel0, *s0_h, *s0_p, *sel_p0, *th, *tp)
+            else:
+                th = tp = None
+                mx.eval(*st["shared_kv"], *st["index_keys"], *st["candidates"],
+                        *anc_h, *anc_p, *sel0, *s0_h, *s0_p, *sel_p0)
+            for j, k in enumerate(stem_miss_keys):
+                live = {
+                    "shared_kv": st["shared_kv"][j],
+                    "index_keys": st["index_keys"][j],
+                    "candidates": st["candidates"][j],
+                    "anchor_h": anc_h[j],
+                    "anchor_pre": anc_p[j],
+                    "sel0": sel0[j],
+                    "s0_h": s0_h[j],
+                    "s0_pre": s0_p[j],
+                    "sel_p0": sel_p0[j],
+                    "teacher_h": th[j] if th is not None else None,
+                    "teacher_pre": tp[j] if tp is not None else None,
+                }
+                resolved[k] = live
+                rec = {
+                    "shared_kv": _mx_to_host(live["shared_kv"]),
+                    "index_keys": _mx_to_host(live["index_keys"]),
+                    "candidates": _mx_to_host(live["candidates"]),
+                    "anchor_h": _mx_to_host(live["anchor_h"]),
+                    "anchor_pre": _mx_to_host(live["anchor_pre"]),
+                    "sel0": _mx_to_host(live["sel0"]),
+                    "s0_h": _mx_to_host(live["s0_h"]),
+                    "s0_pre": _mx_to_host(live["s0_pre"]),
+                    "sel_p0": _mx_to_host(live["sel_p0"]),
+                    "teacher_h": _mx_to_host(live["teacher_h"]) if live["teacher_h"] is not None else None,
+                    "teacher_pre": _mx_to_host(live["teacher_pre"]) if live["teacher_pre"] is not None else None,
+                }
+                cache.put(k, rec)
+
+        if teacher_miss_keys:
+            st_t = {
+                "shared_kv": [resolved[k]["shared_kv"] for k in teacher_miss_keys],
+                "index_keys": [resolved[k]["index_keys"] for k in teacher_miss_keys],
+                "candidates": [resolved[k]["candidates"] for k in teacher_miss_keys],
+                "selected": [resolved[k]["sel_p0"] for k in teacher_miss_keys],
+            }
+            th, tp = self._run_frozen_stack(
+                self.coda,
+                [resolved[k]["s0_h"] for k in teacher_miss_keys],
+                [resolved[k]["s0_pre"] for k in teacher_miss_keys],
+                st_t,
+                scale,
+            )
+            mx.eval(*th, *tp)
+            for j, k in enumerate(teacher_miss_keys):
+                resolved[k]["teacher_h"] = th[j]
+                resolved[k]["teacher_pre"] = tp[j]
+                cache.attach_teacher(k, _mx_to_host(th[j]), _mx_to_host(tp[j]))
+
+        state = {
+            "shared_kv": [resolved[k]["shared_kv"] for k in keys],
+            "index_keys": [resolved[k]["index_keys"] for k in keys],
+            "candidates": [resolved[k]["candidates"] for k in keys],
+            "selected": [resolved[k]["sel0"] for k in keys],
+        }
+        anchor = ([resolved[k]["anchor_h"] for k in keys], [resolved[k]["anchor_pre"] for k in keys])
+        sel0_out = [resolved[k]["sel0"] for k in keys]
+        s0 = ([resolved[k]["s0_h"] for k in keys], [resolved[k]["s0_pre"] for k in keys])
+        sel_p0_out = [resolved[k]["sel_p0"] for k in keys]
+        teacher = (
+            ([resolved[k]["teacher_h"] for k in keys], [resolved[k]["teacher_pre"] for k in keys])
+            if need_teacher
+            else None
+        )
+        return state, anchor, sel0_out, s0, sel_p0_out, teacher
+
     # ---- chain
     def _forward_rows(self, hs, pres, state, lora, scale, keep, *, force_carry=False,
-                      carry_masks=None, elide_masks=None):
+                      carry_masks=None, elide_masks=None, stem_precomputed=None):
         """Layer-major looped chain over a sub-batch. Returns (h_last, pre_last, ctx); ctx holds the stores of the
         trainable visits (keep=True), the anchor, every pass's input s_{p-1}, and s_0 with its selection state (the T = 1
         teacher's start)."""
@@ -754,14 +1043,24 @@ class LoopModel(T.Model):
                 visits.append((L, p, role, hs, pres, store, layer))
             return outs, nxt
 
-        for L in self.prelude:
-            hs, pres = run(L, 0, "prelude", hs, pres)
-        anchor = (hs, pres)
-        sel0 = list(state["selected"])  # the selection the core's first layer read on pass 0
-        s0 = sel_p0 = s_prev = sel_prev = None
+        s_prev = sel_prev = None
         cd_at = None if keep else loop_cd_pass(self.loop_cd_omega, self.loop_cd_ref, self.passes)
         cd_ref = None
-        for p in range(self.passes):
+        if stem_precomputed is not None:
+            anchor, sel0, s0, sel_p0 = stem_precomputed
+            hs, pres = s0
+            state["selected"] = list(sel_p0)
+            start_p = 1
+            if cd_at == 0:
+                cd_ref = hs
+        else:
+            for L in self.prelude:
+                hs, pres = run(L, 0, "prelude", hs, pres)
+            anchor = (hs, pres)
+            sel0 = list(state["selected"])  # the selection the core's first layer read on pass 0
+            s0 = sel_p0 = None
+            start_p = 0
+        for p in range(start_p, self.passes):
             if p:
                 q = self._q(p)
                 if keep:
@@ -919,7 +1218,17 @@ class LoopModel(T.Model):
 
     def final_states(self, rows, lora, scale):
         """Forward-only (h_last, pre_last) per row, layer-major (the eval scorer's entry point)."""
-        hs, pres, state = self._load_rows(rows, self._comp_for(lora, scale))
+        comp = self._comp_for(lora, scale)
+        if self._can_use_stem_cache(comp):
+            need_t = self.passes == 1
+            state, anchor, sel0, s0, sel_p0, t_pair = self._resolve_stem_batch(rows, scale, need_teacher=need_t)
+            if need_t:
+                return t_pair
+            hs, pres, _ = self._forward_rows(
+                None, None, state, lora, scale, keep=False, stem_precomputed=(anchor, sel0, s0, sel_p0)
+            )
+            return hs, pres
+        hs, pres, state = self._load_rows(rows, comp)
         hs, pres, _ = self._forward_rows(hs, pres, state, lora, scale, keep=False)
         return hs, pres
 
@@ -1030,17 +1339,28 @@ class LoopModel(T.Model):
         """Generic looped rows_grads: head_fn(i, h, pre, teacher_state_or_None) -> (d h, d pre, info) per row.
         Returns [(LoRA grads, info)] in row order with info['loop_grads'] = {flat key: fp32}."""
         comp = self._comp_for(lora, scale)
-        hs, pres, state = self._load_rows(rows, comp)
-        if comp is not None:
-            state["d_shared_kv"] = [mx.zeros(kv.shape, dtype=mx.float32) for kv in state["shared_kv"]]
-        hs, pres, ctx = self._forward_rows(hs, pres, state, lora, scale, keep=True, force_carry=force_carry,
-                                           carry_masks=carry_masks, elide_masks=elide_masks)
-        if not ctx["visits"]:
-            raise ValueError("nothing to train at this depth (stem mode at T = 1)")
+        if self._can_use_stem_cache(comp):
+            state, anchor, sel0, s0, sel_p0, t_pair = self._resolve_stem_batch(rows, scale, need_teacher=teacher)
+            hs, pres, ctx = self._forward_rows(
+                None, None, state, lora, scale, keep=True, force_carry=force_carry,
+                carry_masks=carry_masks, elide_masks=elide_masks,
+                stem_precomputed=(anchor, sel0, s0, sel_p0),
+            )
+            if not ctx["visits"]:
+                raise ValueError("nothing to train at this depth (stem mode at T = 1)")
+            th, tp = t_pair if teacher else (None, None)
+        else:
+            hs, pres, state = self._load_rows(rows, comp)
+            if comp is not None:
+                state["d_shared_kv"] = [mx.zeros(kv.shape, dtype=mx.float32) for kv in state["shared_kv"]]
+            hs, pres, ctx = self._forward_rows(hs, pres, state, lora, scale, keep=True, force_carry=force_carry,
+                                               carry_masks=carry_masks, elide_masks=elide_masks)
+            if not ctx["visits"]:
+                raise ValueError("nothing to train at this depth (stem mode at T = 1)")
+            th, tp = self.teacher_states(ctx, lora, scale, state) if teacher else (None, None)
         routes = {}
         for L, p, role, _, _, store, _ in ctx["visits"]:  # the last visit of a layer (the final pass) names its routes
             routes[L] = store["idx"]
-        th, tp = self.teacher_states(ctx, lora, scale, state) if teacher else (None, None)
         ph, pp = self.prev_pass_states(ctx, lora, scale, state) if prev_pass else (None, None)
         self._last_prev_states = (ph, pp)
         d_out, d_pre, infos = [], [], []
