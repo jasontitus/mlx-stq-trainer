@@ -36,8 +36,8 @@ they do not validate the current engine's numerical behavior.
 ## 1. Install and inspect
 
 ```bash
-cd ~/experiments/exl3-qlora/apple
-uv sync --locked
+# from the root of your clone (there is no committed uv.lock, so not --locked)
+uv sync
 export EXL3_MODEL="$HOME/models/DeepSeek-V4.1-Flash-streaming-repack-exl3-3.0bpw"
 uv run exl3-mlx doctor --model "$EXL3_MODEL" --memory-gib 2 --verify-records
 uv run pytest

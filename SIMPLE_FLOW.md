@@ -26,8 +26,8 @@ short-text comparison/generation steps below are not practical long-patch infere
 ## Launch the local interface
 
 ```bash
-cd ~/experiments/exl3-qlora/apple
-uv sync --locked
+# from the root of your clone (there is no committed uv.lock, so not --locked)
+uv sync
 uv run exl3-mlx studio
 ```
 

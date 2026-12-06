@@ -150,7 +150,7 @@ tools/with_gpu_lock.sh loop-sft-ctl -- python tools/loop_sft_train.py --pack $VI
   --rows loopdata/rows.jsonl --core 24-31 --max-train-passes 3 --steps 600 --control --out runs/loop-sft-ctl
 ```
 
-- **Logs** (`log.jsonl`): each step records the sampled depths, CE, KL, the stop penalty, grad norm and the entry gate magnitudes. Every `--val-every` steps a `val` line records held-out NLL at T = 1..max. T = 1 must stay constant: it is the stock model.
+- **Logs** (`log.jsonl`): each step records the sampled depths, CE, KL, the stop penalty, grad norm and the entry gate magnitudes. Every `--val-every` steps, and at the last step, a `val` line records held-out NLL at T = 1..max. T = 1 must stay constant: it is the stock model.
 - **Watch what the loop contributes, not the gate size.** Adam noise alone moves `gs_absmax` by a few 1e-3, so it cannot
   tell "unused" from "budget-limited". Each loop-arm `val` line also records `nll_by_T_gates0` (the same model with the gates
   at 0: the trained LoRA without the looped state) and `loop_gain_by_T` = gates0 − trained. **Pre-registered rule:**
@@ -159,6 +159,18 @@ tools/with_gpu_lock.sh loop-sft-ctl -- python tools/loop_sft_train.py --pack $VI
   `grad_norm_entry` / `grad_norm_lora`.
 - **Resume** refuses a checkpoint whose config (e.g. `--control`, `--steps`, `--seed`, lrs) or training rows differ.
 - **Resume:** `--resume runs/loop-sft/ckpt/step-NNNNNN`.
+- **Checkpoints:** saves are atomic (written to a temporary directory and renamed), so a crash never leaves a
+  half-written `ckpt/step-NNNNNN`. A save replaces an existing step directory of the same number, so resuming from
+  step 100 into a directory that still holds step 200 overwrites step 200 when the run reaches it.
+- **Stem cache (optional, off by default):** `EXL3_STEM_CACHE_GB=<GB>` keeps each row's frozen stem outputs (and the
+  T = 1 teacher's) in host RAM, so a repeat visit of a row skips the frozen layers. It is bit-exact. Size it with care:
+  - The budget is host RAM **on top of** the trainer's own peak, and it is not clamped. Reported on a 512 GB M3 Ultra:
+    `EXL3_STEM_CACHE_GB=64`–`96` (e.g. `80`) ran cleanly; `180` was killed by macOS jetsam (exit 137) once the cache
+    had grown to 143 GB next to a 228 GB MLX peak. Scale that to your machine (roughly 15% of RAM).
+  - The trainer prints a `RuntimeWarning` for a budget above 96 GB. It does not lower the budget.
+  - Step lines carry `stem_cache` (used GB, entries, hits, evictions) when it is on.
+  - Training steps, `final_states` (e.g. `tools/loop_eval.py`) and the trainer's validation (`final_states_multi`) all
+    read the cache.
 
 ## 6. Read it
 

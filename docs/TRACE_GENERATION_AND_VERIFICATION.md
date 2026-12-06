@@ -64,7 +64,7 @@ In `R5-A`, **`314 / 334` (`94.01%`)** candidates passed all checks (`1,752,171` 
 ### Gate 3 — Exact `DeepSeek-V4.1` Chat Encoding & Loss Masking ([`tools/loop_data_build.py`](../tools/loop_data_build.py))
 `loop_data_build.py` converts verified traces into `rows.jsonl` + `rows.npz` using `exl3_mlx.dsv41_chat` and `exl3_mlx.dsv41_turns` (tested against `sushi`'s pinned Jinja template in [`tests/test_dsv41_turns.py`](../tests/test_dsv41_turns.py)):
 - **Origin-Aware Special Tokens:** Added-token strings appearing inside user prompts, code blocks, or tool outputs remain literal text tokens rather than forging control tokens.
-- **No Mid-Answer Truncation:** Single-turn rows exceeding `--max-tokens` are dropped outright (`--no-direct-fallback`); multi-turn agent trajectories are cut strictly at the end of a complete assistant turn (`<eos>`), never mid-turn, and require `>= 1` supervised turn.
+- **No Mid-Answer Truncation:** Single-turn rows exceeding `--max-tokens` are dropped, never truncated (a row that is too long only with its reasoning is first re-rendered in its direct form; this tool has no flag to turn that off); multi-turn agent trajectories are cut strictly at the end of a complete assistant turn (`<eos>`), never mid-turn, and require `>= 1` supervised turn.
 - **Stop-Guard Indexing:** Records exact `think_end` (`</think>`) and `<eos>` token positions so `LoopSFT` can apply the one-sided stopping penalty (`--lam-stop`, `--guard-eos`) that prevents recurrent passes from prematurely terminating `<think>` chains.
 
 ### Gate 4 — Post-Generation Token-Level Decontamination & Trainer Receipt ([`tools/loop_decontam.py`](../tools/loop_decontam.py))
@@ -109,12 +109,13 @@ keep = [l for l in src.read_text().splitlines() if l.strip() and json.loads(l).g
 pathlib.Path("/path/to/r5/verified_only_r5.jsonl").write_text("\n".join(keep) + "\n")
 '
 
-# 3. Render DeepSeek-V4.1 chat tokens (explicit Effort 50/75/100 preserved, no Direct fallback)
+# 3. Render DeepSeek-V4.1 chat tokens (explicit Effort 50/75/100 preserved). A row longer than --max-tokens with
+#    its reasoning is re-rendered in its direct form, and dropped if it is still too long.
 python tools/loop_data_build.py \
   --tokenizer /path/to/DeepSeek-V4.1-Flash-1017 \
   --out /path/to/r5/sup \
   --source traces:/path/to/r5/verified_only_r5.jsonl \
-  --max-tokens 28672 --think-frac 1.0 --no-direct-fallback \
+  --max-tokens 28672 --think-frac 1.0 \
   --exclude /path/to/evalset-code/items.jsonl
 
 # 4. Run post-tokenization 13-gram benchmark decontamination (writes .decontam.json receipt)
@@ -129,10 +130,27 @@ python tools/loop_decontam.py \
   --out-keys /path/to/r5/sup/keys.clean.txt
 
 # 5. Precompute Layer-20 prefix states from official MXFP4 weights
+#    --token-map is a DIRECTORY holding engram-token-map.u32, engram-token-map.u32.json and tokenizer.json.
+# 5a. Engram inputs: the row IDs these rows need (plan.json), then the module weights and the row blob
+#     (engram_L{1,14}.bin + table_identity.json) read from the stock model shards
+python tools/prefix/build_engram_plan.py \
+  --model /path/to/DeepSeek-V4.1-Flash-1017 \
+  --token-map /path/to/engram_token_map \
+  --rows /path/to/r5/sup/rows.npz \
+  --keys /path/to/r5/sup/keys.clean.txt \
+  --out /path/to/r5/engram/plan.json
+python tools/prefix/extract_engram_remote.py \
+  --snapshot /path/to/DeepSeek-V4.1-Flash-1017 \
+  --out-modules /path/to/r5/engram/engram_modules.safetensors \
+  --plan /path/to/r5/engram/plan.json \
+  --out-rows-dir /path/to/r5/engram/blob
+# 5b. The entries. Engram rows come from --engram-blob + --engram-plan (as here) or from --sidecars <dir>
 python tools/prefix/mxfp4_b20_produce.py \
   --model /path/to/DeepSeek-V4.1-Flash-1017 \
-  --engram-dir /path/to/engram_extracted \
-  --token-map /path/to/engram-token-map.u32 \
+  --engram-modules /path/to/r5/engram/engram_modules.safetensors \
+  --token-map /path/to/engram_token_map \
+  --engram-blob /path/to/r5/engram/blob \
+  --engram-plan /path/to/r5/engram/plan.json \
   --rows /path/to/r5/sup/rows.npz \
   --keys /path/to/r5/sup/keys.clean.txt \
   --out /path/to/r5/entries-mxfp4
@@ -144,11 +162,14 @@ python tools/loop_sft_gate.py \
   --rows /path/to/r5/sup/rows.clean.jsonl \
   --core 24-35 --out /path/to/r5/gate_receipt
 
+# An official MXFP4 checkpoint is detected from --pack (there is no --mxfp4 flag). --val-rows is a COUNT: the first N
+# supervised rows of --rows are held out for validation (there is no separate validation file). --guard-eos needs
+# --lam-stop > 0; 0.2 is the value used in docs/LOOP_SFT_PILOT_2026-11-27.md, not a recorded R5-A setting.
 python tools/loop_sft_train.py \
-  --pack /path/to/DeepSeek-V4.1-Flash-1017 --mxfp4 \
+  --pack /path/to/DeepSeek-V4.1-Flash-1017 \
   --entries /path/to/r5/entries-mxfp4 \
   --rows /path/to/r5/sup/rows.clean.jsonl \
-  --val-rows /path/to/r5/val.clean.jsonl \
-  --core 24-35 --steps 300 --indep-cursors --guard-eos \
+  --val-rows 32 \
+  --core 24-35 --steps 300 --indep-cursors --lam-stop 0.2 --guard-eos \
   --out /path/to/r5/runs/r5a
 ```

@@ -385,6 +385,29 @@ def test_batches_by_rows_and_by_token_budget():
     assert LE.batches([], 2, 1000) == []
 
 
+def test_loopanc_arm_under_delta_rms_match_is_the_trainers_anchor_only_model(tmp_path):
+    """Under delta_rms_match the anchor-only entry must drop gm too (rms_match would re-inflate the anchor-only delta to
+    full size): the trainer's validation passes spec.delta_rms_match to LP.anchor_only_loop, and so must the eval arm."""
+    from dataclasses import replace
+    m, d = _stem_ckpt(tmp_path)
+    spec, loop = LP.load_loop(d / "loop")
+    d2 = tmp_path / "ckpt" / "step-000020"
+    LP.save_loop(d2 / "loop", replace(spec, delta_rms_match=True), loop, training={"step": 20, "cfg": {"scale": 2.0}})
+    items = _items()
+    rows = [{"entry": 300 + k, "input_ids": it["input_ids"], "loss_start": it["loss_start"], "i": k}
+            for k, it in enumerate(items)]
+    full = _arm_scores(m, f"l=loop:{d2}@2", items, rows)
+    anc = _arm_scores(m, f"a=loopanc:{d2}@2", items, rows)
+    assert anc != full
+    m.set_loop(LP.anchor_only_loop(loop, delta_rms_match=True))  # what loop_sft.val_nll_multi's anchor_t2 scores
+    m.passes = 2
+    want = []
+    for k in range(0, len(rows), 2):
+        hs, pres = m.final_states(rows[k:k + 2], LE.base_lora(m.layers), 2.0)
+        want += [LE.head_scores(m, h, p, it) for it, h, p in zip(items[k:k + 2], hs, pres)]
+    assert anc == want
+
+
 def test_loopanc_arm_sits_between_loop0_and_loop_and_has_its_own_cache(tmp_path):
     a = LE.parse_arm("z=loopanc:runs/x/ckpt/step-000100@2")
     assert a["kind"] == "loopanc" and a["T"] == 2 and a["path"] == "runs/x/ckpt/step-000100"

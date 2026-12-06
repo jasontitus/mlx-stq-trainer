@@ -166,14 +166,19 @@ gradient. This is experimental code, not a production quality claim.
 
 ## Setup and commands
 
+Run these from the root of your clone. The repository has no committed `uv.lock`, so use plain `uv sync`: it resolves
+the dependencies in `pyproject.toml`, creates `.venv` and writes a local `uv.lock`.
+
 ```bash
-cd ~/experiments/exl3-qlora/apple
-uv sync --locked
+uv sync
 uv run pytest
 uv run exl3-mlx doctor \
   --model ~/models/DeepSeek-V4.1-Flash-streaming-repack-exl3-3.0bpw \
   --memory-gib 2 --verify-records
 ```
+
+On Linux the `mlx` wheel also needs a backend package, which `uv sync` does not install: after syncing, run
+`uv pip install 'mlx[cpu]==0.32.4'` (or `'mlx[cuda12]==0.32.4'` on an NVIDIA GPU). A later `uv sync` removes it again.
 
 | Command | Purpose |
 | --- | --- |
