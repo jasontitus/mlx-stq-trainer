@@ -1,43 +1,142 @@
-# EXL3 / STQ / MXFP4 Recurrent Trainer & `vLLM` Loop Plugin for DeepSeek-V4.1
+# mlx-stq-trainer: fine-tune DeepSeek-V4.1-Flash on a Mac
 
-Recurrent-depth (`Looped DeepSeek-V4.1-Flash-1017`) trainer, `vLLM` serving plugin ([`vllm_loop/`](vllm_loop/)), and Apple Silicon / CUDA streaming MoE QLoRA engine.
+**mlx-stq-trainer trains LoRA adapters for `deepseek-ai/DeepSeek-V4.1-Flash-1017` on hardware that cannot hold the
+model in memory.** It reads quantized weights straight from disk and streams the mixture-of-experts layers in and out
+as it needs them. That makes it possible to fine-tune this very large model on a single Apple Silicon Mac, with
+strict memory limits, instead of a GPU cluster. The same code also runs on a single large NVIDIA GPU.
 
-### Credits & Upstream Inspiration
-- **Training Engine Lineage:** Evolved from **[`UnstableLlama/exl3-qlora`](https://github.com/UnstableLlama/exl3-qlora)** (commit `068f586c`), originally built on **Turboderp's [`ExLlamaV3`](https://github.com/turboderp-org/exllamav3)** trellis quantization codebooks and Hadamard QLoRA math (`EXL3LoRAHadFunction`), and extended here to Apple Silicon MLX (`exl3_mlx`), `sushi` `STQ` packs, and fused `4-bit` CUDA `mx.gather_qmm` `MXFP4` boundary-20 recurrent depth training ([`docs/CUDA_MXFP4_TRAINING_ACCELERATION.md`](docs/CUDA_MXFP4_TRAINING_ACCELERATION.md)).
-- **Inference Engines:**
-  - **Apple Silicon (`48 GB–512 GB` Macs):** **[`beamivalice/sushi`](https://github.com/beamivalice/sushi)** (`STQ-1.75bpw` & `STQ-2.7bpw` packs by `beamster` on Hugging Face; recurrent loop decoder integration in [`beamivalice/sushi#280`](https://github.com/beamivalice/sushi/pull/280)) + **LoopCD** ([`arXiv:2610.02185`](https://arxiv.org/abs/2610.02185)).
-  - **NVIDIA CUDA (`MXFP4/FP8` Full Precision):** **[`vLLM`](https://github.com/vllm-project/vllm)** via the drop-in [`vllm_loop/`](vllm_loop/) `vllm.general_plugins` package (`dsv41_loop`).
-  - **Hugging Face Adapter Weights (`R5-A@300`, `R5-A@250`, `R4-B'@200`):** **[`sliderforthewin/Looped-DeepSeek-V4.1-Flash`](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash)**.
-  - **Turnkey Mac & CUDA One-Liners + Eval Kit:** **[`jasontitus/dsv41-loop-eval`](https://github.com/jasontitus/dsv41-loop-eval)**.
-  - **Trace Generation, Verification & Decontamination Pipeline (`R5-A`):** **[`docs/TRACE_GENERATION_AND_VERIFICATION.md`](docs/TRACE_GENERATION_AND_VERIFICATION.md)**.
+It is the training half of the **Looped DeepSeek-V4.1-Flash** project. The looped-reasoning adapters published at
+[`sliderforthewin/Looped-DeepSeek-V4.1-Flash`](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash)
+were trained here. To *run* those adapters or reproduce the benchmarks, you want
+[`jasontitus/dsv41-loop-eval`](https://github.com/jasontitus/dsv41-loop-eval), not this repo.
+
+> **Status: experimental research code.** The training workflow, the memory limits and the exactness checks are
+> verified (see the reference sections below). The tool makes no claim that an adapter you train will improve
+> answer quality: measure that on your own task.
+
+## Why you would use it
+
+- **To fine-tune DeepSeek-V4.1-Flash on your own data, on a Mac.** Supply CSV, JSON, JSONL or chat data, run a short
+  pilot, compare the adapter against the base model, then keep training. A browser interface (`exl3-mlx studio`)
+  walks you through it.
+- **To train looped-reasoning ("recurrent-depth") adapters.** These run a block of middle layers (24–35) more than
+  once per token, giving the model extra computation on hard problems. They add about 33M trainable parameters. With
+  one pass, the model is bit-for-bit the stock model.
+- **To reproduce or extend the published looped adapters**, for example a new data mix or a new training objective.
+  The exact settings behind `v41-000060` are in [docs/V41_RECIPE.md](docs/V41_RECIPE.md).
+
+**You probably don't want it** if you only want to *use* the looped model: run the one-line installer in
+[`dsv41-loop-eval`](https://github.com/jasontitus/dsv41-loop-eval). The same applies if you want to fine-tune a
+different model family; only DeepSeek-V4.1-Flash is supported.
+
+## Two ways to use it
+
+| | **Standard fine-tuning** | **Looped-reasoning training** |
+|---|---|---|
+| You get | A LoRA adapter trained on your own examples | A recurrent-depth adapter in the same format as `v41-000060` |
+| Start with | `exl3-mlx studio` or `exl3-mlx finetune` | `tools/loop_sft_train.py` |
+| Base weights | Local EXL3 3.0-bpw streaming repack | sushi STQ 1.75-bpw pack (Mac), or the official MXFP4 checkpoint (CUDA) |
+| Hardware | Apple Silicon Mac. The default profile caps the trainer at 16 GiB and keeps 32 GiB free for the system | Large-memory hardware. Runs so far used an M5 Max, an M3 Ultra (512 GB), and 96–141 GB NVIDIA GPUs (RTX PRO 6000, H200) |
+| Training data | Your CSV / JSON / JSONL / chat file | Verified, decontaminated reasoning traces that you build (the published adapters' data is not released) |
+| Using the result | Inside this tool (`chat`, `compare`, `generate`). The adapter format is private to this tool | Export once with `tools/loop_export_sushi.py`. Serve with sushi on a Mac, or with vLLM through [`vllm_loop/`](vllm_loop/) |
+| Guide | [SIMPLE_FLOW.md](SIMPLE_FLOW.md) | [docs/LOOP_SFT.md](docs/LOOP_SFT.md) |
+
+## Quick start: standard fine-tuning (Mac)
+
+```bash
+git clone https://github.com/jasontitus/mlx-stq-trainer && cd mlx-stq-trainer
+uv sync                      # creates .venv (there is no committed uv.lock)
+uv run exl3-mlx studio       # local browser UI: check data, train, compare, export
+```
+
+Or do the same from the command line:
+
+```bash
+export EXL3_MODEL="$HOME/models/DeepSeek-V4.1-Flash-streaming-repack-exl3-3.0bpw"
+
+# 1. Import the data and look at the exact prompt/answer split before training
+uv run exl3-mlx finetune --model "$EXL3_MODEL" --data my-examples.jsonl \
+  --output artifacts/my-pilot --steps 2 --prepare-only
+
+# 2. Train a 2-step pilot, then try it
+uv run exl3-mlx resume artifacts/my-pilot --steps 2
+uv run exl3-mlx chat artifacts/my-pilot --prompt 'Your test prompt'
+
+# 3. Continue to 10 total updates, compare against the base model, export
+uv run exl3-mlx resume artifacts/my-pilot --steps 10 --no-compare
+uv run exl3-mlx compare artifacts/my-pilot
+uv run exl3-mlx export-adapter artifacts/my-pilot --output artifacts/my-adapter
+```
+
+Add `--profile development` for a larger 80 GiB budget on a machine with at least 112 GiB free; see
+[RESOURCE_PROFILES.md](RESOURCE_PROFILES.md). Every command accepts `--help`.
+
+## Quick start: looped-reasoning training
+
+This is a multi-stage pipeline. Each stage has its own tool and a doc with full commands.
+
+1. **Build training data.** Sample traces from the stock model and keep only those that pass their tests. Then render
+   them in DeepSeek's chat format and remove anything that overlaps the benchmarks:
+   `loop_build_r5_prompts.py` → `loop_generate_verify.py` → `loop_data_build.py` → `loop_decontam.py`.
+   See [docs/TRACE_GENERATION_AND_VERIFICATION.md](docs/TRACE_GENERATION_AND_VERIFICATION.md).
+2. **Cache the frozen layers.** Layers 0–19 never train. Run them once per row and store their layer-20 output
+   (`tools/prefix/`); training then starts every row from that cache. Same doc, step 5.
+3. **Check the setup and measure speed.** `tools/loop_sft_gate.py` checks that the untrained loop reproduces the
+   stock model exactly. `loop_sft_train.py --time-steps 10` projects the run time and peak memory.
+4. **Train.**
+   ```bash
+   python tools/loop_sft_train.py --pack <weights> --entries <layer-20 cache> --rows <rows.jsonl> \
+     --core 24-35 --coda-lora-layers 2 --max-train-passes 3 --steps 600 --out runs/my-loop
+   ```
+   Also train a `--control` run: the same adapter and data with no loop, so you can tell the loop's effect from
+   ordinary fine-tuning. The `v41-000060` settings are in [docs/V41_RECIPE.md](docs/V41_RECIPE.md).
+5. **Score offline.** `tools/loop_eval.py` compares base, control and loop at each depth on held-out rows.
+6. **Export and serve.** Run `tools/loop_export_sushi.py <ckpt/step-N> --out <dir>`. The output directory loads in
+   sushi on a Mac, or in vLLM through [`vllm_loop/`](vllm_loop/). Benchmark it with
+   [`dsv41-loop-eval`](https://github.com/jasontitus/dsv41-loop-eval).
+
+Before you start a long run, read [CHANGELOG.md](CHANGELOG.md). It lists which recent fixes change trained weights.
+
+## Where to read more
+
+| If you want to… | Read |
+|---|---|
+| Fine-tune on your own data, step by step | [SIMPLE_FLOW.md](SIMPLE_FLOW.md), then [RECIPE.md](RECIPE.md) for engine controls |
+| Set memory and cache limits | [RESOURCE_PROFILES.md](RESOURCE_PROFILES.md) |
+| Understand the looped design and its checks | [docs/LOOP_SFT.md](docs/LOOP_SFT.md), [docs/LOOP_B20.md](docs/LOOP_B20.md) |
+| Reproduce `v41-000060` | [docs/V41_RECIPE.md](docs/V41_RECIPE.md) |
+| Build and verify training data | [docs/TRACE_GENERATION_AND_VERIFICATION.md](docs/TRACE_GENERATION_AND_VERIFICATION.md) |
+| Train on NVIDIA GPUs | [docs/CUDA_MXFP4_TRAINING_ACCELERATION.md](docs/CUDA_MXFP4_TRAINING_ACCELERATION.md) |
+| Serve with vLLM | [vllm_loop/README.md](vllm_loop/README.md) (`vllm_looped_dsv41/` is a deprecated prototype) |
+| Know whether a fix means re-training or re-evaluating | [CHANGELOG.md](CHANGELOG.md) |
+| Find which tool, branch or past run is which | [REPO_GUIDE.md](REPO_GUIDE.md) |
+| Fine-tune on Metal kernel edits (ktune) | [KERNEL_TUNING.md](KERNEL_TUNING.md), [docs/UPSTREAM_INTAKE.md](docs/UPSTREAM_INTAKE.md) |
+| Know what is borrowed from MLX-LM and why | [SOURCES.md](SOURCES.md), [PORTING.md](PORTING.md) |
+| Know what the quality gates mean | [QUALITY.md](QUALITY.md) |
 
 ---
 
-An experimental port of [UnstableLlama/exl3-qlora](https://github.com/UnstableLlama/exl3-qlora)
-with real EXL3 Metal decoding, activation gradients, streamed experts and a usable
-DeepSeek V4.1 adapter workflow.
+## Reference
 
-**Start with the [standard fine-tuning guide](SIMPLE_FLOW.md)** and run
-`uv run exl3-mlx studio` for the local browser interface. The project CLI and
-`SFTTrainer` Python API share CSV/JSON/chat import, safe resume and paired
-comparisons. The [advanced recipe](RECIPE.md) covers engine controls.
-Use `--profile development` for the explicit 80 GiB process budget and 8 GiB
-packed expert cache, or select Development in Studio. Decoded caching stays off
-after a slower measured MoE-layer experiment. It requires 112 GiB reclaimable
-at startup including system reserve. Low-memory defaults remain available; see
-[resource profiles and overrides](RESOURCE_PROFILES.md). Cache speedups require
-measurement on the actual workload.
-The tool reuses MLX-LM's data processors, loss and LoRA forward; see
-[what is reused and why](SOURCES.md).
+The rest of this file records what has been measured, how the engine works, and where it came from. You don't need
+it to get started.
 
-The [usefulness review](reports/usability-review.md) assesses beginner usability
-and framework compatibility at the previous revision. The [standard workflow
-review](reports/standard-sft-review.md) records the new implementation and fixes.
-For learning Metal inference optimizations from Git
-history, see the [task assessment](reports/metal-training-assessment.md) and its
-previous context audit. See [kernel tuning](KERNEL_TUNING.md) for the ktune archive flow.
+### Credits and upstream
 
-## Current kernel-tuning extension
+- **Training engine:** evolved from [`UnstableLlama/exl3-qlora`](https://github.com/UnstableLlama/exl3-qlora)
+  (commit `068f586c`). That project is built on Turboderp's [`ExLlamaV3`](https://github.com/turboderp-org/exllamav3)
+  trellis quantization and Hadamard QLoRA math (`EXL3LoRAHadFunction`). This repo ports it to Apple Silicon MLX
+  (`exl3_mlx`), adds sushi STQ packs, and adds a fused 4-bit CUDA `mx.gather_qmm` MXFP4 path for boundary-20 loop
+  training.
+- **Mac inference:** [`beamivalice/sushi`](https://github.com/beamivalice/sushi) with `beamster`'s STQ-1.75bpw and
+  STQ-2.7bpw packs; its loop decoder is in [`beamivalice/sushi#280`](https://github.com/beamivalice/sushi/pull/280).
+  LoopCD decoding is from [`arXiv:2610.02185`](https://arxiv.org/abs/2610.02185).
+- **CUDA inference:** [`vLLM`](https://github.com/vllm-project/vllm), through the `dsv41_loop` plugin in
+  [`vllm_loop/`](vllm_loop/).
+- **Published adapters:** `v41-000060` (recommended), plus the legacy `R5-A@300`, `R5-A@250` and `R4-B'@200`, at
+  [`sliderforthewin/Looped-DeepSeek-V4.1-Flash`](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash).
+
+### Current kernel-tuning extension
 
 The [ktune flow](KERNEL_TUNING.md) imports complete archived edits, checks their
 source/evidence identities, prepares standard SFT projects, and audits fitting
@@ -108,7 +207,7 @@ across this arithmetic change is rejected. Independent full-model parity and
 new-kernel speedups remain unverified. See the [long-context design review](reports/long-context-design-review.md)
 and [ktune adversarial review](reports/ktune-adversarial-review.md).
 
-## Previous revision's operational evidence
+### Previous revision's operational evidence
 
 The following results were recorded before the scale fix, including standard
 workflow revision `4352b83e`. They establish what those implementations did and
@@ -164,7 +263,7 @@ Independent native full-model logit parity and useful trained text quality remai
 unverified. Activation FP8/FP4 rounding uses an explicit identity straight-through
 gradient. This is experimental code, not a production quality claim.
 
-## Setup and commands
+### Setup and commands
 
 Run these from the root of your clone. The repository has no committed `uv.lock`, so use plain `uv sync`: it resolves
 the dependencies in `pyproject.toml`, creates `.venv` and writes a local `uv.lock`.
@@ -228,7 +327,7 @@ uv run python scripts/validate_expert.py
 The target validators fetch only four pinned matrices (under 12 MiB payload),
 enforce byte limits, and record hashes. Weights and generated adapters stay ignored.
 
-## How memory stays bounded
+### How memory stays bounded
 
 Selected EXL3 matrices are read through a bounded packed-weight LRU, and Engram
 reads fetch only needed rows. The full expert/Engram banks never become resident.
@@ -259,7 +358,7 @@ no vision, MTP, higher derivatives or `mx.compile`. Generation recomputes the
 whole prefix and has no KV decode cache. Adapters use a private format loaded by
 this tool; external serving/PEFT mapping and fusion are not implemented.
 
-## EXL3 and architecture verification
+### EXL3 and architecture verification
 
 The Metal decoder implements tail-biting ring windows, tensor-core fragment
 permutation, all three procedural codebooks, integer 1–8 bpw, and mul1
@@ -297,7 +396,7 @@ A separate 60-step matrix adapter fit decreased synthetic loss from 0.0696842 to
 0.00278163, kept base weights unchanged, and reloaded exactly. Evidence lives in
 [`reports/`](reports/), including the full-model probe and its measurement scope.
 
-## Sources and license
+### Sources and license
 
 Upstream baseline: `068f586c00724e3eabbf4165fb66c355da9af4df`. Format references:
 [`tests/testlib/trellis.py`](../tests/testlib/trellis.py),
