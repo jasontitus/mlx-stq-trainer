@@ -353,8 +353,12 @@ def row_objective(r, cfg):
             rel = np.union1d(cand[::cfg.kl_stride], rel)
     if sup and cfg.stop_ce_mask_below:
         for _, e, k in spans:
-            if k < cfg.stop_ce_mask_below:
-                ce_w[e - ls] = 0.0
+            idx = e - ls
+            if k < cfg.stop_ce_mask_below and 0 <= idx < n:
+                ce_w[idx] = 0.0
+        sw = float(ce_w.sum())
+        if sw > 0.0:
+            ce_w = (ce_w / sw).astype(np.float32)
     stop_mask = np.zeros(n, bool)
     for a, e, _ in spans:
         stop_mask[a - ls:e - ls] = True

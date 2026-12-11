@@ -269,7 +269,7 @@ def main(argv=None):
         json.dumps(meta, indent=1, default=str))
     log({"event": "start", "step": tr.step, **meta["rows"], "trainable": meta["trainable"],
          "coda_adapted": meta["coda_adapted"]})
-    depths = list(range(1, a.max_train_passes + 1))
+    depths = [1] if a.control else list(range(1, a.max_train_passes + 1))
     if a.time_steps:
         times = []
         for _ in range(a.time_steps):
@@ -306,8 +306,10 @@ def main(argv=None):
                 raise SystemExit(f"power stop: {why}")
         if val and (tr.step % a.val_every == 0 or tr.step == until):
             log(val_rec(tr.step))
+            mx.clear_cache()
         elif probe and tr.step % a.probe_val_every == 0:
             log(val_rec(tr.step, probe, "probe_val"))
+            mx.clear_cache()
 
     until = int(a.until_step) if int(a.until_step) > 0 else int(a.steps)
     if until > int(a.steps):
@@ -347,6 +349,8 @@ def val_record(model, rows, depths, scale, pass_tokens, control, step, event="va
     rec = {"event": event, "step": step, "rows": len(rows),
            "nll_by_T": nll_by_T,
            "entry": estats}
+    if control and 1 in nll_by_T:
+        rec["nll_t1_control"] = nll_by_T[1]
     if want_abl:
         rec["nll_t1_control"] = t1_ctl
         rec["nll_by_T_gates0"] = {t: t1_ctl for t in loop_ts}

@@ -970,7 +970,7 @@ class LoopModel(T.Model):
         return self._stem_cache.stats()
 
     def _can_use_stem_cache(self, comp) -> bool:
-        return bool(self.stem and (not self.control) and comp is None and self._stem_cache.enabled)
+        return bool(self.stem and comp is None and self._stem_cache.enabled)
 
     @classmethod
     def from_parts(cls, spec, *, cfg, layers, weights, head, norm, load_row, boundary=20, spec_layers=(),
@@ -1065,9 +1065,9 @@ class LoopModel(T.Model):
                         "anchor_h": _host_to_mx(rec["anchor_h"]),
                         "anchor_pre": _host_to_mx(rec["anchor_pre"]),
                         "sel0": _host_to_mx(rec["sel0"]),
-                        "s0_h": _host_to_mx(rec["s0_h"]),
-                        "s0_pre": _host_to_mx(rec["s0_pre"]),
-                        "sel_p0": _host_to_mx(rec["sel_p0"]),
+                        "s0_h": _host_to_mx(rec["s0_h"]) if rec["s0_h"] is not None else None,
+                        "s0_pre": _host_to_mx(rec["s0_pre"]) if rec["s0_pre"] is not None else None,
+                        "sel_p0": _host_to_mx(rec["sel_p0"]) if rec["sel_p0"] is not None else None,
                         "teacher_h": _host_to_mx(rec["teacher_h"]) if rec["teacher_h"] is not None else None,
                         "teacher_pre": _host_to_mx(rec["teacher_pre"]) if rec["teacher_pre"] is not None else None,
                     }
@@ -1084,18 +1084,26 @@ class LoopModel(T.Model):
             hs, pres, st = self._load_rows(stem_miss_rows, None)
             hs, pres = self._run_frozen_stack(self.prelude, hs, pres, st, scale)
             anc_h, anc_p, sel0 = hs, pres, list(st["selected"])
-            st["selected"] = list(sel0)
-            s0_h, s0_p = self._run_frozen_stack(self.core, anc_h, anc_p, st, scale)
-            sel_p0 = list(st["selected"])
-            if need_teacher:
-                st["selected"] = list(sel_p0)
-                th, tp = self._run_frozen_stack(self.coda, s0_h, s0_p, st, scale)
-                mx.eval(*st["shared_kv"], *st["index_keys"], *st["candidates"],
-                        *anc_h, *anc_p, *sel0, *s0_h, *s0_p, *sel_p0, *th, *tp)
-            else:
+            if self.control and not need_teacher:
+                s0_h = [None] * len(stem_miss_keys)
+                s0_p = [None] * len(stem_miss_keys)
+                sel_p0 = [None] * len(stem_miss_keys)
                 th = tp = None
-                mx.eval(*st["shared_kv"], *st["index_keys"], *st["candidates"],
-                        *anc_h, *anc_p, *sel0, *s0_h, *s0_p, *sel_p0)
+                mx.eval(*st["shared_kv"], *st["index_keys"], *st["candidates"], *anc_h, *anc_p, *sel0)
+            else:
+                st["selected"] = list(sel0)
+                s0_h, s0_p = self._run_frozen_stack(self.core, anc_h, anc_p, st, scale)
+                sel_p0 = list(st["selected"])
+                if need_teacher:
+                    st["selected"] = list(sel_p0)
+                    th, tp = self._run_frozen_stack(self.coda, s0_h, s0_p, st, scale)
+                    mx.eval(*st["shared_kv"], *st["index_keys"], *st["candidates"],
+                            *anc_h, *anc_p, *sel0, *s0_h, *s0_p, *sel_p0, *th, *tp)
+                else:
+                    th = tp = None
+                    mx.eval(*st["shared_kv"], *st["index_keys"], *st["candidates"],
+                            *anc_h, *anc_p, *sel0, *s0_h, *s0_p, *sel_p0)
+            keep_s0 = not self.control
             for j, k in enumerate(stem_miss_keys):
                 live = {
                     "shared_kv": st["shared_kv"][j],
@@ -1104,9 +1112,9 @@ class LoopModel(T.Model):
                     "anchor_h": anc_h[j],
                     "anchor_pre": anc_p[j],
                     "sel0": sel0[j],
-                    "s0_h": s0_h[j],
-                    "s0_pre": s0_p[j],
-                    "sel_p0": sel_p0[j],
+                    "s0_h": s0_h[j] if keep_s0 else None,
+                    "s0_pre": s0_p[j] if keep_s0 else None,
+                    "sel_p0": sel_p0[j] if keep_s0 else None,
                     "teacher_h": th[j] if th is not None else None,
                     "teacher_pre": tp[j] if tp is not None else None,
                 }
@@ -1118,28 +1126,51 @@ class LoopModel(T.Model):
                     "anchor_h": _mx_to_host(live["anchor_h"]),
                     "anchor_pre": _mx_to_host(live["anchor_pre"]),
                     "sel0": _mx_to_host(live["sel0"]),
-                    "s0_h": _mx_to_host(live["s0_h"]),
-                    "s0_pre": _mx_to_host(live["s0_pre"]),
-                    "sel_p0": _mx_to_host(live["sel_p0"]),
+                    "s0_h": _mx_to_host(live["s0_h"]) if live["s0_h"] is not None else None,
+                    "s0_pre": _mx_to_host(live["s0_pre"]) if live["s0_pre"] is not None else None,
+                    "sel_p0": _mx_to_host(live["sel_p0"]) if live["sel_p0"] is not None else None,
                     "teacher_h": _mx_to_host(live["teacher_h"]) if live["teacher_h"] is not None else None,
                     "teacher_pre": _mx_to_host(live["teacher_pre"]) if live["teacher_pre"] is not None else None,
                 }
                 cache.put(k, rec)
 
         if teacher_miss_keys:
-            st_t = {
-                "shared_kv": [resolved[k]["shared_kv"] for k in teacher_miss_keys],
-                "index_keys": [resolved[k]["index_keys"] for k in teacher_miss_keys],
-                "candidates": [resolved[k]["candidates"] for k in teacher_miss_keys],
-                "selected": [resolved[k]["sel_p0"] for k in teacher_miss_keys],
-            }
-            th, tp = self._run_frozen_stack(
-                self.coda,
-                [resolved[k]["s0_h"] for k in teacher_miss_keys],
-                [resolved[k]["s0_pre"] for k in teacher_miss_keys],
-                st_t,
-                scale,
-            )
+            need_core_first = any(resolved[k]["s0_h"] is None for k in teacher_miss_keys)
+            if need_core_first:
+                st_c = {
+                    "shared_kv": [resolved[k]["shared_kv"] for k in teacher_miss_keys],
+                    "index_keys": [resolved[k]["index_keys"] for k in teacher_miss_keys],
+                    "candidates": [resolved[k]["candidates"] for k in teacher_miss_keys],
+                    "selected": [resolved[k]["sel0"] for k in teacher_miss_keys],
+                }
+                c_h, c_p = self._run_frozen_stack(
+                    self.core,
+                    [resolved[k]["anchor_h"] for k in teacher_miss_keys],
+                    [resolved[k]["anchor_pre"] for k in teacher_miss_keys],
+                    st_c,
+                    scale,
+                )
+                st_t = {
+                    "shared_kv": st_c["shared_kv"],
+                    "index_keys": st_c["index_keys"],
+                    "candidates": st_c["candidates"],
+                    "selected": list(st_c["selected"]),
+                }
+                th, tp = self._run_frozen_stack(self.coda, c_h, c_p, st_t, scale)
+            else:
+                st_t = {
+                    "shared_kv": [resolved[k]["shared_kv"] for k in teacher_miss_keys],
+                    "index_keys": [resolved[k]["index_keys"] for k in teacher_miss_keys],
+                    "candidates": [resolved[k]["candidates"] for k in teacher_miss_keys],
+                    "selected": [resolved[k]["sel_p0"] for k in teacher_miss_keys],
+                }
+                th, tp = self._run_frozen_stack(
+                    self.coda,
+                    [resolved[k]["s0_h"] for k in teacher_miss_keys],
+                    [resolved[k]["s0_pre"] for k in teacher_miss_keys],
+                    st_t,
+                    scale,
+                )
             mx.eval(*th, *tp)
             for j, k in enumerate(teacher_miss_keys):
                 resolved[k]["teacher_h"] = th[j]
@@ -1190,11 +1221,16 @@ class LoopModel(T.Model):
         cd_ref = None
         if stem_precomputed is not None:
             anchor, sel0, s0, sel_p0 = stem_precomputed
-            hs, pres = s0
-            state["selected"] = list(sel_p0)
-            start_p = 1
-            if cd_at == 0:
-                cd_ref = hs
+            if self.control:
+                hs, pres = anchor
+                state["selected"] = list(sel0)
+                start_p = 0
+            else:
+                hs, pres = s0
+                state["selected"] = list(sel_p0)
+                start_p = 1
+                if cd_at == 0:
+                    cd_ref = hs
         else:
             for L in self.prelude:
                 hs, pres = run(L, 0, "prelude", hs, pres)
@@ -1362,7 +1398,7 @@ class LoopModel(T.Model):
         """Forward-only (h_last, pre_last) per row, layer-major (the eval scorer's entry point)."""
         comp = self._comp_for(lora, scale)
         if self._can_use_stem_cache(comp):
-            need_t = self.passes == 1
+            need_t = (self.passes == 1) and (not self.control)
             state, anchor, sel0, s0, sel_p0, t_pair = self._resolve_stem_batch(rows, scale, need_teacher=need_t)
             if need_t:
                 return t_pair
