@@ -199,6 +199,9 @@ def main(argv=None):
     _tcg = float(os.environ.get("EXL3_TRAIN_CACHE_GB", "0"))
     if _tcg > 0:
         block.set_fast(prefetch=4, lazy_decode=True, expert_f32=False, expert_cache_gb=_tcg, compile=True)
+    if os.environ.get("EXL3_METAL_XRAY_FAST", "0") == "1":
+        from exl3_mlx import stq_metal_xray
+        stq_metal_xray.install()
     lo, hi = (int(x) for x in a.core.split("-"))
     b_init_scale = float(a.b_init_scale) if float(a.b_init_scale) > 0 else (8.0 if a.sushi_compat else 0.0)
     spec = LP.LoopSpec(lo, hi + 1, passes=a.max_train_passes, lora_mode="stem", entry_rank=a.entry_rank,
@@ -322,6 +325,8 @@ def val_record(model, rows, depths, scale, pass_tokens, control, step, event="va
     nll_t1_control (1-pass same-LoRA), nll_by_T_anchor, state_gain_t2 = NLL(anchor_only) - NLL(T=2),
     loop_vs_t1_control_t2 = NLL(T=1 control) - NLL(T=2), and entry gate tanh stats (mean|tanh(gs)|, p95, max).
     Uses bit-exact shared-chain val_nll_multi (~2x faster) and caches invariant Stock T=1 NLL across steps."""
+    if os.environ.get("EXL3_SKIP_VAL", "0") == "1":
+        return {"event": f"{event}_offloaded", "step": int(step), "rows": len(rows), "t_val_s": 0.0}
     t0 = time.perf_counter()
     init = step == 0 and event == "val" and not warmstarted
     run = [1] if init else list(depths)
@@ -374,6 +379,8 @@ def S_model(a, spec, *, sites=block.SITES):
     m = LP.LoopModel(a.pack, spec, layers=range(21, 40), boundary=20, frozen_spec_layers=(20,))
     m.keep_ffn_side = not a.low_mem
     m.keep_attn_side = (not a.low_mem) and (os.environ.get("EXL3_KEEP_ATTN_SIDE", "0") == "1")
+    if os.environ.get("EXL3_FAST_SPEC_BATCH", "0") == "1":
+        m.fast_spec_batch = True
     m.stop_id = a.stop_id
     m.eos_id = a.eos_id
     m.set_loop(m.new_loop(sites=sites))

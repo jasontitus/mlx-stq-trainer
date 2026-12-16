@@ -15,6 +15,18 @@ This file tracks cross-repository fixes, optimizations, evaluation harness updat
 
 ---
 
+## [2026-12-16] Metal-XRay Custom STQ Kernels (`1.494×`) & Zero-Pause Async Eval Offload
+
+### Training & Evaluation Speedups *(Opt-In via Env Vars — Defaults Unchanged)*
+- **`src/exl3_mlx/stq_metal_xray.py` (`EXL3_METAL_XRAY_FAST=1` in `loop_sft_train.py` & `loop_eval.py`):**
+  - Added four `metal-xray` AIR/PSO-verified custom Metal kernels (`stq_scale_fwht128_in`, `stq_fwht128_scale_out`, `stq_f16w_f32acc_gemm_nn`, `stq_f16w_f32acc_gemm_nt`, all `PSO Max Threads/TG = 1024`, `0 B` private alloca spill, `0` stride-verified bank conflicts, `<= 5,248 B` static TG SRAM) plus an analytic `@mx.custom_function` VJP on `stq_base`.
+  - Eliminates `m.astype(mx.float32)`'s `5×` DRAM traffic amplification on `fp16` streamed/cached MoE expert banks (`M <= 192`) and removes MLX's 16-op `stq_base` autograd tape.
+  - Verified **`1.494×` (`6.911s -> 4.626s`)** full-layer forward+backward speedup across an 8-pass rotated palindromic ABBA benchmark on real `DeepSeek-V4.1-Flash-1214` (`STQ-2.7bpw`) Layer 24 (`Apple9` M4 Pro), and **`-27.75 GB` (`78.89 GB -> 51.14 GB`)** lower peak MLX unified memory on `128 GB` `Apple10` M5 Max (`depth=3` unfrozen-LoRA steps in `~98–101s` when paired with `EXL3_KEEP_ATTN_SIDE=1`, `EXL3_QUERY_CHUNK=64`, `EXL3_FAST_SPEC_BATCH=1`, and internal-NVMe `EXL3_TRAIN_CACHE_GB=24`). Full dossier: [`docs/METAL_XRAY_FASTPATH.md`](docs/METAL_XRAY_FASTPATH.md).
+- **Zero-Pause Async Multi-Mac Validation Offload (`EXL3_SKIP_VAL=1` & `EXL3_FAST_SPEC_BATCH=1` in `tools/loop_sft_train.py`):**
+  - Allows offloading teacher-forced `probe_val`/`val` and `Sushi` generation evaluations to a second Mac (`0.0s` validation pause on the training GPU) without passing `--val-rows 0` or `--val-every 0`, preserving `rows_digest` and exact `--resume` compatibility.
+
+---
+
 ## [2026-12-06] Cross-Repo Audit, PR Hardening & Model-Card Updates
 
 ### 1. Training-Math & Objective Fixes *(Affect Future Checkpoints Only)*

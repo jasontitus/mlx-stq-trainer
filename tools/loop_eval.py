@@ -227,9 +227,13 @@ def apply_fast(model, cache_gb):
     prefetched, decodes stay lazy (no sync per expert), experts are widened to fp32 once, kernels compiled, and decoded
     experts kept in an LRU cache of cache_gb. Off Apple GPUs this is what keeps the GPU busy: the per-row path syncs once
     per expert per row."""
-    flags = block.set_fast(prefetch=4, lazy_decode=True, expert_f32=True, expert_cache_gb=float(cache_gb), compile=True)
+    use_xray = os.environ.get("EXL3_METAL_XRAY_FAST", "0") == "1"
+    if use_xray:
+        from exl3_mlx import stq_metal_xray
+        stq_metal_xray.install()
+    flags = block.set_fast(prefetch=4, lazy_decode=True, expert_f32=not use_xray, expert_cache_gb=float(cache_gb), compile=True)
     model.fast_spec_batch = True
-    return dict(flags, spec_batch=True)
+    return dict(flags, spec_batch=True, metal_xray=use_xray)
 
 
 def cached_results(f, fm, ident, n):
