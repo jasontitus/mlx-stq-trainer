@@ -304,13 +304,33 @@ class TurnEncoder:
     def __init__(self, tok):
         if hasattr(tok, "tok") and hasattr(tok, "path"):
             self.tok, self.path = tok.tok, tok.path
+            self._fast = getattr(tok, "_fast", None)
         elif isinstance(tok, (str, Path)):
             from tokenizers import Tokenizer
             p = Path(tok)
             self.path = p / "tokenizer.json" if p.is_dir() else p
             self.tok = Tokenizer.from_file(str(self.path))
+            if callable(getattr(self.tok, "no_truncation", None)):
+                self.tok.no_truncation()
+            elif getattr(self.tok, "truncation", None) is not None:
+                try:
+                    self.tok.truncation = None
+                except AttributeError:
+                    pass
+            if callable(getattr(self.tok, "no_padding", None)):
+                self.tok.no_padding()
+            elif getattr(self.tok, "padding", None) is not None:
+                try:
+                    self.tok.padding = None
+                except AttributeError:
+                    pass
+            self._fast = None
         else:
             self.tok, self.path = tok, None
+            self._fast = None
+        if self._fast is None:
+            self._fast = self.tok.compile() if callable(getattr(self.tok, "compile", None)) else self.tok
+        self._id_lookup = self._fast if hasattr(self._fast, "id_to_token") else self.tok
         added = self.tok.get_added_tokens_decoder()
         self.specials = {t.content: i for i, t in added.items() if t.content}
         framing = {self.specials[x] for x in (BOS, EOS, SYSTEM, USER, ASSISTANT)}
@@ -333,13 +353,17 @@ class TurnEncoder:
             out += [t.id for t in self.tok.model.tokenize(piece)]
         return out
 
+    def decode(self, ids, *, skip_special_tokens=False):
+        runner = self._fast if hasattr(self._fast, "decode") else self.tok
+        return runner.decode(ids, skip_special_tokens=skip_special_tokens)
+
     def _segment(self, seg, dirty):
-        ids = self._plain(seg) if dirty else self.tok.encode(seg, add_special_tokens=False).ids
+        ids = self._plain(seg) if dirty else self._fast.encode(seg, add_special_tokens=False).ids
         lens = []
         for t in ids:
             n = self._blen.get(t)
             if n is None:
-                n = self._blen[t] = len(self.tok.id_to_token(t))  # byte-level: one char per byte
+                n = self._blen[t] = len(self._id_lookup.id_to_token(t))  # byte-level: one char per byte
             lens.append(n)
         if sum(lens) != len(seg.encode("utf-8")):
             raise AssertionError("segment tokens do not cover the segment's bytes")

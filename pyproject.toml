@@ -14,7 +14,7 @@ dependencies = [
     "mlx-lm==0.32.0",
     "numpy>=2.0",
     "safetensors>=0.6",
-    "tokenizers>=0.22,<1",
+    "tokenizers>=0.22",
 ]
 
 [project.scripts]

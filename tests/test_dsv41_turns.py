@@ -238,7 +238,7 @@ def test_token_ids_match_encoding_the_oracle_text(tenc):
         if c["messages"][-1]["role"] != "assistant":
             continue
         ids, labels, _ = tenc.conversation(c["messages"], c["tools"], thinking=c["thinking"], effort=c["effort"])
-        assert ids == tenc.tok.encode(_oracle(tpl, c), add_special_tokens=False).ids, f"case {k}"
+        assert ids == tenc._fast.encode(_oracle(tpl, c), add_special_tokens=False).ids, f"case {k}"
         assert len(labels) == len(ids)
 
 
@@ -370,7 +370,7 @@ def test_lone_surrogates_become_replacement_characters(tenc):
     t = DT.render_text(msgs, TOOLS, thinking=False)
     assert "bytes: \ufffd\ufffd ok \U0001F389" in t and "<｜System｜>late note" in t
     row = DT.conversation_row(tenc, msgs, TOOLS)
-    assert tenc.tok.decode(row["input_ids"], skip_special_tokens=False) == t
+    assert tenc.decode(row["input_ids"], skip_special_tokens=False) == t
 
 
 def test_runs_round_trip():

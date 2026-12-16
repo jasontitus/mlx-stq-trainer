@@ -15,6 +15,7 @@ from .context import ENGINE_SEMANTICS, MAX_CONTEXT_TOKENS
 def load_examples(path, tokenizer, *, seq_length, vocab_size):
     if not 2 <= seq_length <= MAX_CONTEXT_TOKENS:
         raise ValueError("seq_length must be in 2..32768")
+    runner = tokenizer.compile() if callable(getattr(tokenizer, "compile", None)) else tokenizer
     examples = []
     for number, line in enumerate(Path(path).read_text().splitlines(), 1):
         if not line.strip():
@@ -23,7 +24,7 @@ def load_examples(path, tokenizer, *, seq_length, vocab_size):
         if set(row) == {"text"} and isinstance(row["text"], str):
             # Each document has its own causal/Engram boundary. Never concatenate
             # unrelated samples or silently reinterpret a chat messages schema.
-            ids = [0] + tokenizer.encode(row["text"], add_special_tokens=False).ids + [1]
+            ids = [0] + runner.encode(row["text"], add_special_tokens=False).ids + [1]
         elif set(row) == {"input_ids"}:
             ids = row["input_ids"]
         else:

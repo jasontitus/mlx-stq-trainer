@@ -44,6 +44,7 @@ import numpy as np
 
 from . import loop as LP
 from . import stqtrain as T
+from .packing import pack_bfd_bitset
 
 
 @dataclass
@@ -90,13 +91,16 @@ class SFTConfig:
     prog_margin_w: float = 0.0  # v4.1: Dual Progressive Margin loss weight
     prog_margin_d1: float = 0.05  # v4.1: margin below T=1 reference NLL
     prog_margin_prev: float = 0.025  # v4.1: margin below pass T-1 NLL on T >= 3 steps
+    pack_bfd: bool = False  # O(1) 3-level bitset Best-Fit-Decreasing micro-batch packing when pass_tokens > 0
 
 
-def pass_groups(picks, rows_per_pass, pass_tokens=0):
+def pass_groups(picks, rows_per_pass, pass_tokens=0, *, bfd=False):
     """The step's micro-batches, in pick order: rows_per_pass rows each, or (pass_tokens > 0) consecutive rows while
-    their tokens sum to at most pass_tokens (a row over the budget alone)."""
+    their tokens sum to at most pass_tokens (or O(1) 3-level bitset BFD when bfd=True; a row over budget goes alone)."""
     if pass_tokens <= 0:
         return [picks[i:i + rows_per_pass] for i in range(0, len(picks), rows_per_pass)]
+    if bfd and len(picks) > 2:
+        return pack_bfd_bitset(picks, lambda r: len(r["input_ids"]) - 1, pass_tokens)
     groups, cur, n = [], [], 0
     for r in picks:
         t = len(r["input_ids"]) - 1
@@ -454,7 +458,7 @@ class LoopSFT:
                 k = step * self.cfg.rows_per_step + j
                 perm = self._perm(len(pool), k // len(pool), salt)
                 picks.append(pool[int(perm[k % len(pool)])])
-        groups = pass_groups(picks, self.cfg.rows_per_pass, self.cfg.pass_tokens)
+        groups = pass_groups(picks, self.cfg.rows_per_pass, self.cfg.pass_tokens, bfd=self.cfg.pack_bfd)
         out = []
         for g in groups:
             d = 1 if self.cfg.control else sample_depth(rng, self.cfg.max_train_passes, self.cfg.t2_prob)
@@ -713,7 +717,7 @@ class LoopSFT:
 
 
 def val_nll(model, rows, depths, scale=2.0, batch=2, *, zero_gates=False, batch_tokens=0, ablate=None,
-            control_t1=False, pos_edges=None, by_pos=None):
+            control_t1=False, pos_edges=None, by_pos=None, pack_bfd=False):
     """Mean supervised NLL (a masked row: over its loss_mask tokens) of held-out rows at each depth (T = 1 is the stock
     model in stem mode unless control_t1=True, which runs the 1-pass same-LoRA control [core+coda LoRAs ON, entry
     bypassed, depth=1])."""
@@ -731,7 +735,7 @@ def val_nll(model, rows, depths, scale=2.0, batch=2, *, zero_gates=False, batch_
         for t in depths:
             model.passes = t
             vals, bsum, bcnt = [], np.zeros(len(edges) - 1), np.zeros(len(edges) - 1)
-            for grp in pass_groups(rows, batch, batch_tokens):
+            for grp in pass_groups(rows, batch, batch_tokens, bfd=pack_bfd):
                 for r, lp in zip(grp, model.logprobs_batched(grp, none, scale)):
                     lp = np.asarray(lp, np.float64)
                     ls = int(r["loss_start"])
@@ -757,23 +761,25 @@ def val_nll(model, rows, depths, scale=2.0, batch=2, *, zero_gates=False, batch_
 
 
 def val_nll_multi(model, rows, depths, scale=2.0, batch=2, *, batch_tokens=0,
-                  include_control_t1=False, include_anchor_t2=False):
+                  include_control_t1=False, include_anchor_t2=False, pack_bfd=False):
     """Bit-exact shared-chain version of calling val_nll separately across `depths`, control_t1, and anchor_t2.
     Returns {key: mean_nll} for each int in `depths` plus optional 'control_t1' and 'anchor_t2'."""
     depths = list(dict.fromkeys(int(d) for d in depths))
     if (not model.stem) or model.control or float(model.loop_cd_omega) != 0.0:
-        out = val_nll(model, rows, depths, scale, batch, batch_tokens=batch_tokens) if depths else {}
+        out = val_nll(model, rows, depths, scale, batch, batch_tokens=batch_tokens, pack_bfd=pack_bfd) if depths else {}
         if include_control_t1:
-            out["control_t1"] = val_nll(model, rows, [1], scale, batch, batch_tokens=batch_tokens, control_t1=True)[1]
+            out["control_t1"] = val_nll(model, rows, [1], scale, batch, batch_tokens=batch_tokens,
+                                        control_t1=True, pack_bfd=pack_bfd)[1]
         if include_anchor_t2:
             drm = bool(getattr(model.spec, "delta_rms_match", False))
             out["anchor_t2"] = val_nll(model, rows, [2], scale, batch, batch_tokens=batch_tokens,
-                                       ablate=lambda lp: LP.anchor_only_loop(lp, delta_rms_match=drm))[2]
+                                       ablate=lambda lp: LP.anchor_only_loop(lp, delta_rms_match=drm),
+                                       pack_bfd=pack_bfd)[2]
         return out
     none = {L: {} for L in model.layers}
     keys = list(depths) + (["control_t1"] if include_control_t1 else []) + (["anchor_t2"] if include_anchor_t2 else [])
     vals = {k: [] for k in keys}
-    for grp in pass_groups(rows, batch, batch_tokens):
+    for grp in pass_groups(rows, batch, batch_tokens, bfd=pack_bfd):
         res = model.logprobs_multi(grp, none, scale, depths,
                                    include_control_t1=include_control_t1,
                                    include_anchor_t2=include_anchor_t2)

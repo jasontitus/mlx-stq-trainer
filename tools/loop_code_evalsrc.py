@@ -56,7 +56,8 @@ def main():
     from tokenizers import Tokenizer
     p = Path(a.tokenizer)
     tok = Tokenizer.from_file(str(p / "tokenizer.json" if p.is_dir() else p))
-    ntok = lambda s: len(tok.encode(str(s), add_special_tokens=False).ids)  # noqa: E731
+    fast_tok = tok.compile() if callable(getattr(tok, "compile", None)) else tok
+    ntok = lambda s: len(fast_tok.encode(str(s), add_special_tokens=False).ids)  # noqa: E731
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=False)
     rng = random.Random(a.seed)

@@ -24,10 +24,12 @@ from collections import defaultdict
 from pathlib import Path
 
 N = 13
+_WORD_RE = re.compile(r"[a-z0-9_]+")
+_REPO_LINK_RE = re.compile(r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)")
 
 
 def words(text):
-    return re.findall(r"[a-z0-9_]+", str(text).lower())
+    return _WORD_RE.findall(str(text).lower())
 
 
 def shingles(text, n=N):
@@ -80,31 +82,71 @@ def sha256_file(p):
 
 
 class Index:
+    """Inverted n-gram shingle index using interned integer word-ID tuples (zero string-join churn on scan)."""
+
     def __init__(self, items):
         self.items = items
         self.size = []
         self.by = defaultdict(list)
+        self._vocab: dict[str, int] = {}
         for i, it in enumerate(items):
-            sh = shingles(it["text"])
+            sh = self._bench_shingles_intern(it["text"])
             self.size.append(len(sh))
             for s in sh:
                 self.by[s].append(i)
         self.repos = {repo_key(it["repo"]): it["bench"] for it in items if it.get("repo")}
         self.repo_names = {k.split("/")[-1] for k in self.repos}
 
+    def _bench_shingles_intern(self, text, n=N):
+        w = words(text)
+        if not w:
+            return set()
+        vocab = self._vocab
+        wids = [vocab.setdefault(tok, len(vocab) + 1) for tok in w]
+        if len(wids) < n:
+            return {tuple(wids)}
+        return {tuple(wids[i:i + n]) for i in range(len(wids) - n + 1)}
+
+    def _query_shingles(self, text, n=N):
+        w = words(text)
+        nw = len(w)
+        if nw == 0:
+            return ()
+        wids = list(map(self._vocab.get, w))
+        if nw < n:
+            return (tuple(wids),) if all(wids) else ()
+        # Fast skip when fewer than n words even exist in the benchmark vocabulary
+        if nw - wids.count(None) < n:
+            return ()
+        out = set()
+        bad_countdown = 0
+        for i, wid in enumerate(wids):
+            if wid is None:
+                bad_countdown = n
+            elif bad_countdown > 0:
+                bad_countdown -= 1
+            if i >= n - 1 and bad_countdown == 0:
+                out.add(tuple(wids[i - n + 1:i + 1]))
+        return out
+
     def hits(self, text, repo, threshold):
         out = []
         rk = repo_key(repo)
         if rk and (rk in self.repos or rk.split("/")[-1] in self.repo_names and "/" not in rk):
             out.append({"rule": "repo", "repo": rk, "bench": self.repos.get(rk)})
-        for m in re.findall(r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)", str(text)):
-            k = repo_key(m)
-            if k in self.repos:
-                out.append({"rule": "repo_link", "repo": k, "bench": self.repos[k]})
+        s_text = str(text)
+        if self.repos and "github.com/" in s_text:
+            for m in _REPO_LINK_RE.findall(s_text):
+                k = repo_key(m)
+                if k in self.repos:
+                    out.append({"rule": "repo_link", "repo": k, "bench": self.repos[k]})
         cnt = defaultdict(int)
-        for s in shingles(text):
-            for i in self.by.get(s, ()):
-                cnt[i] += 1
+        by_get = self.by.get
+        for s in self._query_shingles(s_text):
+            matches = by_get(s)
+            if matches:
+                for i in matches:
+                    cnt[i] += 1
         for i, c in cnt.items():
             frac = c / max(1, self.size[i])
             if frac >= threshold:
@@ -129,14 +171,17 @@ def main(argv=None):
     from tokenizers import Tokenizer
     p = Path(a.tokenizer)
     tok = Tokenizer.from_file(str(p / "tokenizer.json" if p.is_dir() else p))
+    fast_tok = tok.compile() if callable(getattr(tok, "compile", None)) else tok
     items = bench_items(a)
     if not items:
         raise SystemExit("no benchmark items given: nothing to check against")
     idx = Index(items)
     rows = [json.loads(x) for x in Path(a.rows).read_text().split("\n") if x.strip()]
     keep, dropped = [], []
+    # Single-thread decode avoids PyO3+Rayon Vec<Vec<u32>> marshaling overhead (~13x faster than decode_batch)
+    decode_fn = fast_tok.decode
     for r in rows:
-        text = tok.decode(r["input_ids"], skip_special_tokens=False)
+        text = decode_fn(r["input_ids"], skip_special_tokens=False)
         h = idx.hits(text, r.get("repo"), a.threshold)
         if h:
             dropped.append({"id": r.get("id"), "key": r.get("key"), "source": r.get("source"), "hits": h[:5]})

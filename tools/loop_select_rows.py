@@ -167,7 +167,7 @@ def banned_prompts(enc, files):
     banned, tasks = set(), set()
     for f in files:
         for it in jsonl(f):
-            banned.add(norm(it.get("prompt_text") or enc.tok.decode(it["input_ids"], skip_special_tokens=True)))
+            banned.add(norm(it.get("prompt_text") or enc.decode(it["input_ids"], skip_special_tokens=True)))
             if it.get("task_id"):
                 tasks.add(str(it["task_id"]))
     return banned, tasks
@@ -297,7 +297,7 @@ def select_agent(a, tenc, enc, budgets, caps, bench, gate, log=print):
             if row["sup_tokens"] < 2:
                 skipped["few_supervised_tokens"] += 1
                 continue
-            text = enc.tok.decode(row["input_ids"], skip_special_tokens=False)
+            text = enc.decode(row["input_ids"], skip_special_tokens=False)
             hit = bench.hit_rendered(text) if bench is not None else None
             if hit:
                 skipped[hit] += 1
@@ -388,7 +388,7 @@ def select_jackrong(a, enc, gate, log=print):
         if any(jaccard(sh, t) >= a.dup_jaccard for t in sel_sh):
             skipped["near_dup_selected"] += 1
             continue
-        if gate is not None and gate.hits(enc.tok.decode(ids, skip_special_tokens=False), None, a.threshold):
+        if gate is not None and gate.hits(enc.decode(ids, skip_special_tokens=False), None, a.threshold):
             skipped["decontam_gate"] += 1  # the tools/loop_decontam.py test on the row it will build
             continue
         sel_sh.append(sh)
@@ -457,7 +457,7 @@ def verify(a, enc):
         # the rendered row carries the source item: prompt and final answer as text
         bad = 0
         for r in jr:
-            text = enc.tok.decode(r["input_ids"], skip_special_tokens=False)
+            text = enc.decode(r["input_ids"], skip_special_tokens=False)
             prompt, tail = src[str(r["src_id"])]
             bad += not (prompt.strip()[:200] in text and tail in text)
         check("jackrong_row_matches_src_id", bad)
@@ -477,7 +477,7 @@ def verify(a, enc):
         if a.bench_jsonl:  # the curator's any-shared-13-gram rule on what is trained: the rendered row
             bench = BenchGrams(a.bench_jsonl)
             bad = [r["src_id"] for r in ag
-                   if bench.hit_rendered(enc.tok.decode(r["input_ids"], skip_special_tokens=False))]
+                   if bench.hit_rendered(enc.decode(r["input_ids"], skip_special_tokens=False))]
             check("agent_any_bench_13gram_rendered", len(bad), {"rows": bad[:20]})
     rep["rows"] = {f: len(rs) for f, rs in new.items()}
     rep["pass"] = ok

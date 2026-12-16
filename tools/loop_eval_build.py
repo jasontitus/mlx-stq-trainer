@@ -65,11 +65,16 @@ class Enc:
         p = Path(path)
         self.path = p / "tokenizer.json" if p.is_dir() else p
         self.tok = Tokenizer.from_file(str(self.path))
+        self._fast = self.tok.compile() if callable(getattr(self.tok, "compile", None)) else self.tok
         self.eos = self.single(EOS)
         self.think_end = self.single(THINK_END)
 
     def ids(self, text):
-        return self.tok.encode(text, add_special_tokens=False).ids
+        return self._fast.encode(text, add_special_tokens=False).ids
+
+    def decode(self, ids, *, skip_special_tokens=False):
+        runner = self._fast if hasattr(self._fast, "decode") else self.tok
+        return runner.decode(ids, skip_special_tokens=skip_special_tokens)
 
     def single(self, text):
         ids = self.ids(text)

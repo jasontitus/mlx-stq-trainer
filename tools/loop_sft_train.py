@@ -65,6 +65,8 @@ def parse_args(argv=None):
     ap.add_argument("--pass-tokens", type=int, default=0,
                     help="> 0: micro-batch rows by this token budget instead of --rows-per-pass (one pass has a large "
                          "fixed cost; activation memory grows ~3 MB/token at T = 3)")
+    ap.add_argument("--pack-bfd", action="store_true",
+                    help="use O(1) 3-level bitset Best-Fit-Decreasing micro-batch packing with --pass-tokens > 0")
     ap.add_argument("--lr", type=float, default=1e-4, help="entry mixers A/B and gm (gs uses lr * --gate-lr-mult)")
     ap.add_argument("--gate-lr-mult", type=float, default=15.0,
                     help="entry gs gate trains at lr * this")
@@ -245,7 +247,8 @@ def main(argv=None):
                       cot_elision_frac=a.cot_elision_frac,
                       prog_margin_w=a.prog_margin_w,
                       prog_margin_d1=a.prog_margin_d1,
-                      prog_margin_prev=a.prog_margin_prev)
+                      prog_margin_prev=a.prog_margin_prev,
+                      pack_bfd=bool(a.pack_bfd))
     tr = S.LoopSFT(model, sup, ret, cfg, out, log=log)
     if tr.warmstart_info and not a.resume:
         log({"event": "warmstart", **tr.warmstart_info})
@@ -292,7 +295,7 @@ def main(argv=None):
         return val_record(model, val if rows is None else rows, depths, a.scale, a.pass_tokens, a.control, step, event,
                           warmstarted=bool(a.warmstart_loop or a.warmstart_entry),
                           long_rows=long_val if event == "val" else None, long_edges=long_edges,
-                          stock_t1_cache=stock_t1_cache)
+                          stock_t1_cache=stock_t1_cache, pack_bfd=bool(a.pack_bfd))
 
     if val and tr.step == 0:
         log(val_rec(0))
@@ -320,7 +323,7 @@ def main(argv=None):
 
 
 def val_record(model, rows, depths, scale, pass_tokens, control, step, event="val", *, warmstarted=False,
-               long_rows=None, long_edges=(), stock_t1_cache=None):
+               long_rows=None, long_edges=(), stock_t1_cache=None, pack_bfd=False):
     """One val / probe-val log record, including v4 Open-Channel diagnostics:
     nll_t1_control (1-pass same-LoRA), nll_by_T_anchor, state_gain_t2 = NLL(anchor_only) - NLL(T=2),
     loop_vs_t1_control_t2 = NLL(T=1 control) - NLL(T=2), and entry gate tanh stats (mean|tanh(gs)|, p95, max).
@@ -339,12 +342,12 @@ def val_record(model, rows, depths, scale, pass_tokens, control, step, event="va
     want_abl = bool((not control) and loop_ts)
     if want_abl:
         multi = S.val_nll_multi(model, rows, run_eff, scale, batch_tokens=pass_tokens,
-                                include_control_t1=True, include_anchor_t2=True)
+                                include_control_t1=True, include_anchor_t2=True, pack_bfd=pack_bfd)
         nll_by_T = {t: (cached_t1 if (t == 1 and cached_t1 is not None) else multi[t]) for t in run}
         t1_ctl = multi["control_t1"]
         anc = {2: multi["anchor_t2"]}
     else:
-        nll_raw = S.val_nll(model, rows, run_eff, scale, batch_tokens=pass_tokens) if run_eff else {}
+        nll_raw = S.val_nll(model, rows, run_eff, scale, batch_tokens=pass_tokens, pack_bfd=pack_bfd) if run_eff else {}
         nll_by_T = {t: (cached_t1 if (t == 1 and cached_t1 is not None) else nll_raw[t]) for t in run}
         t1_ctl = anc = None
     if can_cache_t1 and 1 in nll_by_T and cache_key not in stock_t1_cache:
@@ -369,7 +372,7 @@ def val_record(model, rows, depths, scale, pass_tokens, control, step, event="va
         lt = [1] if init else [2]
         by = {}
         rec["long_nll_by_T"] = S.val_nll(model, long_rows, lt, scale, batch_tokens=pass_tokens, pos_edges=long_edges,
-                                         by_pos=by)
+                                         by_pos=by, pack_bfd=pack_bfd)
         rec["long_nll_by_pos"] = by
     rec["t_val_s"] = time.perf_counter() - t0
     return rec

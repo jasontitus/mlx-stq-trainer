@@ -19,8 +19,14 @@ THINK_START, THINK_END = "<think>", "</think>"
 EFFORT = {"low": 50, "medium": 62, "high": 75, "xhigh": 87, "max": 100}
 
 
+def _resolve_effort_int(n):
+    if isinstance(n, str) and n in EFFORT:
+        return EFFORT[n]
+    return int(n)
+
+
 def effort_line(n):
-    return f"Reasoning Effort: {int(n)} (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
+    return f"Reasoning Effort: {_resolve_effort_int(n)} (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
 
 
 def effort_for_think_tokens(n_tokens, *, low_max=2048, high_max=8192):
@@ -52,7 +58,8 @@ def continuation_text(answer, *, reasoning=None):
 
 
 class Encoder:
-    """tokenizers.Tokenizer over the pack's tokenizer.json; special tokens are matched inside the text."""
+    """tokenizers.Tokenizer (and v1 CompiledTokenizer when available) over the pack's tokenizer.json;
+    special tokens are matched inside the text."""
 
     def __init__(self, path):
         from pathlib import Path
@@ -61,18 +68,89 @@ class Encoder:
         p = Path(path)
         self.path = p / "tokenizer.json" if p.is_dir() else p
         self.tok = Tokenizer.from_file(str(self.path))
+        if callable(getattr(self.tok, "no_truncation", None)):
+            self.tok.no_truncation()
+        elif getattr(self.tok, "truncation", None) is not None:
+            try:
+                self.tok.truncation = None
+            except AttributeError:
+                pass
+        if callable(getattr(self.tok, "no_padding", None)):
+            self.tok.no_padding()
+        elif getattr(self.tok, "padding", None) is not None:
+            try:
+                self.tok.padding = None
+            except AttributeError:
+                pass
+        self._fast = self.tok.compile() if callable(getattr(self.tok, "compile", None)) else self.tok
         self.eos = self.single(EOS)
         self.think_end = self.single(THINK_END)
         self.think_start = self.single(THINK_START)
+        added_map = self.tok.get_added_tokens_decoder() if hasattr(
+            self.tok, "get_added_tokens_decoder") else {}
+        by_content = {t.content: t for t in added_map.values() if t.content}
+        framing_tokens = (BOS, SYSTEM, USER, ASSISTANT, THINK_START, THINK_END)
+        clean_flags = all(
+            t in by_content
+            and not getattr(by_content[t], "lstrip", False)
+            and not getattr(by_content[t], "rstrip", False)
+            and not getattr(by_content[t], "single_word", False)
+            for t in framing_tokens
+        )
+        self._max_added_len = max((len(c) for c in by_content), default=0)
+        self._added_first = frozenset(c[0] for c in by_content)
+        self._direct_prefix = self.ids(BOS + USER) if clean_flags else None
+        self._direct_open = self.ids(ASSISTANT + THINK_END) if clean_flags else None
+        self._think_open = self.ids(ASSISTANT + THINK_START) if clean_flags else None
+        self._effort_prefix = (
+            {e: self.ids(BOS + SYSTEM + effort_line(e) + USER) for e in set(EFFORT.values())}
+            if clean_flags else {}
+        )
+        self._can_splice = bool(
+            clean_flags
+            and all(
+                self._direct_prefix + self.ids(probe) + self._direct_open
+                == self.ids(BOS + USER + probe + ASSISTANT + THINK_END)
+                for probe in ("a", " a ", "\na\n")
+            )
+        )
 
     def ids(self, text):
-        return self.tok.encode(text, add_special_tokens=False).ids
+        return self._fast.encode(text, add_special_tokens=False).ids
+
+    def ids_batch(self, texts):
+        if not texts:
+            return []
+        if hasattr(self._fast, "encode_batch"):
+            return [enc.ids for enc in self._fast.encode_batch(texts, add_special_tokens=False)]
+        return [self.ids(t) for t in texts]
+
+    def decode(self, ids, *, skip_special_tokens=False):
+        runner = self._fast if hasattr(self._fast, "decode") else self.tok
+        return runner.decode(ids, skip_special_tokens=skip_special_tokens)
 
     def single(self, text):
         ids = self.ids(text)
         if len(ids) != 1:
             raise ValueError(f"{text!r} is not one token: {ids}")
         return ids[0]
+
+    def _assemble_row(self, p_ids, a_ids, r_ids, *, thinking, effort):
+        if p_ids[-1] != (self.think_start if thinking else self.think_end):
+            raise ValueError("prompt does not end in the assistant opener")
+        c_ids = r_ids + [self.think_end] + a_ids if thinking else a_ids
+        ids = p_ids + c_ids + [self.eos]
+        info = {"mode": "think" if thinking else "direct", "effort": effort, "think_tokens": len(r_ids),
+                "think_end": len(p_ids) + len(r_ids) if thinking else None}
+        return ids, len(p_ids), info
+
+    def _tail_safe_for_splice(self, s_prompt: str) -> bool:
+        if not self._can_splice:
+            return False
+        if not self._max_added_len or not s_prompt:
+            return True
+        tail = s_prompt[-self._max_added_len:]
+        return not any(ch in self._added_first for ch in tail)
 
     def row(self, prompt, answer, *, reasoning=None, effort=None, system=None):
         """(input_ids, loss_start, info): the full row with EOS; loss_start = first supervised position; info has
@@ -81,11 +159,69 @@ class Encoder:
         r_ids = self.ids(str(reasoning)) if thinking else []
         if thinking and effort is None:
             effort = effort_for_think_tokens(len(r_ids))
+        elif effort is not None and isinstance(effort, str) and effort in EFFORT:
+            effort = EFFORT[effort]
+        s_prompt = str(prompt)
+        if system is None and self._tail_safe_for_splice(s_prompt):
+            eff_val = (EFFORT["high"] if effort is None else _resolve_effort_int(effort)) if thinking else None
+            pref = self._effort_prefix.get(eff_val) if thinking else self._direct_prefix
+            if pref is not None:
+                opener = self._think_open if thinking else self._direct_open
+                p_ids = pref + self.ids(s_prompt) + opener
+                return self._assemble_row(p_ids, self.ids(str(answer)), r_ids, thinking=thinking, effort=effort)
         p_ids = self.ids(prompt_text(prompt, thinking=thinking, effort=effort, system=system))
-        if p_ids[-1] != (self.think_start if thinking else self.think_end):
-            raise ValueError("prompt does not end in the assistant opener")
-        c_ids = r_ids + [self.think_end] + self.ids(str(answer)) if thinking else self.ids(str(answer))
-        ids = p_ids + c_ids + [self.eos]
-        info = {"mode": "think" if thinking else "direct", "effort": effort, "think_tokens": len(r_ids),
-                "think_end": len(p_ids) + len(r_ids) if thinking else None}
-        return ids, len(p_ids), info
+        return self._assemble_row(p_ids, self.ids(str(answer)), r_ids, thinking=thinking, effort=effort)
+
+    def rows_batch(self, records):
+        """Multi-core batched `row()` over `[(prompt, answer, reasoning, effort, system), ...]`.
+        100% bit-identical to serial `row()` while batching BPE across CPU cores."""
+        if not records:
+            return []
+        pass1_texts = []
+        r_slots = []
+        a_slots = []
+        for prompt, answer, reasoning, effort, system in records:
+            if reasoning is not None:
+                r_slots.append(len(pass1_texts))
+                pass1_texts.append(str(reasoning))
+            else:
+                r_slots.append(None)
+            a_slots.append(len(pass1_texts))
+            pass1_texts.append(str(answer))
+        enc1 = self.ids_batch(pass1_texts)
+
+        pass2_texts = []
+        p_plans = []
+        efforts = []
+        for idx, (prompt, answer, reasoning, effort, system) in enumerate(records):
+            thinking = reasoning is not None
+            r_ids = enc1[r_slots[idx]] if thinking else []
+            if thinking and effort is None:
+                eff = effort_for_think_tokens(len(r_ids))
+            elif effort is not None and isinstance(effort, str) and effort in EFFORT:
+                eff = EFFORT[effort]
+            else:
+                eff = effort
+            efforts.append(eff)
+            s_prompt = str(prompt)
+            eff_val = (EFFORT["high"] if eff is None else _resolve_effort_int(eff)) if thinking else None
+            pref = (self._effort_prefix.get(eff_val) if thinking else self._direct_prefix) if (
+                system is None and self._tail_safe_for_splice(s_prompt)
+            ) else None
+            if pref is not None:
+                p_plans.append(("splice", pref, len(pass2_texts), self._think_open if thinking else self._direct_open))
+                pass2_texts.append(s_prompt)
+            else:
+                p_plans.append(("full", None, len(pass2_texts), None))
+                pass2_texts.append(prompt_text(prompt, thinking=thinking, effort=eff, system=system))
+        enc2 = self.ids_batch(pass2_texts)
+
+        out = []
+        for idx, (_, _, reasoning, _, _) in enumerate(records):
+            thinking = reasoning is not None
+            r_ids = enc1[r_slots[idx]] if thinking else []
+            a_ids = enc1[a_slots[idx]]
+            kind, pref, slot, opener = p_plans[idx]
+            p_ids = (pref + enc2[slot] + opener) if kind == "splice" else enc2[slot]
+            out.append(self._assemble_row(p_ids, a_ids, r_ids, thinking=thinking, effort=efforts[idx]))
+        return out

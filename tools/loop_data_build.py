@@ -169,9 +169,10 @@ def main():
         for line in Path(f).read_text().split("\n"):
             if line.strip():
                 it = json.loads(line)
-                banned.add(norm(it.get("prompt_text") or enc.tok.decode(it["input_ids"], skip_special_tokens=True)))
+                banned.add(norm(it.get("prompt_text") or enc.decode(it["input_ids"], skip_special_tokens=True)))
                 if it.get("task_id"):
                     banned_tasks.add(str(it["task_id"]))
+    banned_long = [b for b in banned if len(b) > 40]
     rows, stats = [], {"by_source": {}, "dropped_long": 0, "dropped_unverified": 0, "dropped_excluded": 0,
                        "dropped_conversation": {}, "skipped_not_train": 0}
     for spec in a.source:
@@ -188,9 +189,10 @@ def main():
             if verified is not None and kind in ("jackrong", "traces") and it["src_id"] not in verified:
                 stats["dropped_unverified"] += 1
                 continue
-            if (it.get("task_id") is not None and str(it["task_id"]) in banned_tasks) or (it["prompt"] and (any(
-                    norm(it["prompt"]) in b or b in norm(it["prompt"]) for b in banned if len(b) > 40) or
-                    norm(it["prompt"]) in banned)):
+            nprompt = norm(it["prompt"]) if (banned and it["prompt"]) else ""
+            if (it.get("task_id") is not None and str(it["task_id"]) in banned_tasks) or (
+                nprompt and (nprompt in banned or any(nprompt in b or b in nprompt for b in banned_long))
+            ):
                 stats["dropped_excluded"] += 1
                 continue
             if "messages" in it:

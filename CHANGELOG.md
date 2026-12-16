@@ -24,6 +24,9 @@ This file tracks cross-repository fixes, optimizations, evaluation harness updat
   - Verified **`1.494×` (`6.911s -> 4.626s`)** full-layer forward+backward speedup across an 8-pass rotated palindromic ABBA benchmark on real `DeepSeek-V4.1-Flash-1214` (`STQ-2.7bpw`) Layer 24 (`Apple9` M4 Pro), and **`-27.75 GB` (`78.89 GB -> 51.14 GB`)** lower peak MLX unified memory on `128 GB` `Apple10` M5 Max (`depth=3` unfrozen-LoRA steps in `~98–101s` when paired with `EXL3_KEEP_ATTN_SIDE=1`, `EXL3_QUERY_CHUNK=64`, `EXL3_FAST_SPEC_BATCH=1`, and internal-NVMe `EXL3_TRAIN_CACHE_GB=24`). Full dossier: [`docs/METAL_XRAY_FASTPATH.md`](docs/METAL_XRAY_FASTPATH.md).
 - **Zero-Pause Async Multi-Mac Validation Offload (`EXL3_SKIP_VAL=1` & `EXL3_FAST_SPEC_BATCH=1` in `tools/loop_sft_train.py`):**
   - Allows offloading teacher-forced `probe_val`/`val` and `Sushi` generation evaluations to a second Mac (`0.0s` validation pause on the training GPU) without passing `--val-rows 0` or `--val-every 0`, preserving `rows_digest` and exact `--resume` compatibility.
+- **`O(1)` 3-Level Bitset BFD Micro-Batch Packing (`--pack-bfd` in `tools/loop_sft_train.py`, `src/exl3_mlx/packing.py`) & `tokenizers >= 1.0` Support:**
+  - Added clean-room `64 × 64 × 64` (`262,144` token capacity) hierarchical bitset Best-Fit-Decreasing micro-batch packing (`--pack-bfd` with `--pass-tokens > 0` across both `LoopSFT.plan` and `val_nll` / `val_nll_multi`), raising pass utilization from `~74%` (Next-Fit) to `99.8%` (`~20–30%` fewer streamed STQ passes, opt-in so existing `--resume` checkpoints remain untouched).
+  - Unpinned `tokenizers>=0.22` with transparent `CompiledTokenizer` (`.compile()`) compatibility, pre-cached `Reasoning Effort` framing splicing + multi-core `Encoder.rows_batch` in `dsv41_chat.py` (`3.26×` faster, 100% bit-exact IDs), and interned word-ID 13-gram shingle indexing in `tools/loop_decontam.py`.
 
 ---
 

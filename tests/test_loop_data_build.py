@@ -102,7 +102,7 @@ def test_messages_rows_render_every_turn(tmp_path):
     rows, man, _ = _build(tmp_path, [f"traces:{p}"], "--think-frac", "0")
     tenc = DT.TurnEncoder(TOK)
     by = {r["src_id"]: r for r in rows}
-    text = tenc.tok.decode(by["m1"]["input_ids"], skip_special_tokens=False)
+    text = tenc.decode(by["m1"]["input_ids"], skip_special_tokens=False)
     assert "apples" in text and "pears" in text and by["m1"]["turns_supervised"] == 2
     assert "loss_mask" not in by["s1"]  # single-turn prompt/answer rows keep the old form
     assert man["conversation"]["rows"] == 1
