@@ -67,6 +67,12 @@ def parse_args(argv=None):
                          "fixed cost; activation memory grows ~3 MB/token at T = 3)")
     ap.add_argument("--pack-bfd", action="store_true",
                     help="use O(1) 3-level bitset Best-Fit-Decreasing micro-batch packing with --pass-tokens > 0")
+    ap.add_argument("--span-shares", default="",
+                    help="vNext fixed-share span CE 'think,stop,code' summing to >0 (e.g. '0.45,0.05,0.50')")
+    ap.add_argument("--deterministic-ret", action="store_true",
+                    help="vNext balanced deterministic retention slot scheduling (eliminates short-trial kl=0 streaks)")
+    ap.add_argument("--lora-round", default="", choices=["", "trainer", "sushi"],
+                    help="optional LoRA rounding alignment ('sushi' matches dsv41_model.zig bf16 boundary rounding)")
     ap.add_argument("--lr", type=float, default=1e-4, help="entry mixers A/B and gm (gs uses lr * --gate-lr-mult)")
     ap.add_argument("--gate-lr-mult", type=float, default=15.0,
                     help="entry gs gate trains at lr * this")
@@ -198,6 +204,9 @@ def main(argv=None):
         if why:
             raise SystemExit(f"power preflight refuses: {why}")
     mx.set_cache_limit(int(a.mlx_cache_limit_gb) << 30)
+    if os.environ.get("EXL3_AUTO_ACCEL", "0") == "1":
+        from exl3_mlx import apple_silicon_profile
+        apple_silicon_profile.apply_recommended_accel_env(total_moe_layers=20)
     _tcg = float(os.environ.get("EXL3_TRAIN_CACHE_GB", "0"))
     if _tcg > 0:
         block.set_fast(prefetch=4, lazy_decode=True, expert_f32=False, expert_cache_gb=_tcg, compile=True)
@@ -248,7 +257,10 @@ def main(argv=None):
                       prog_margin_w=a.prog_margin_w,
                       prog_margin_d1=a.prog_margin_d1,
                       prog_margin_prev=a.prog_margin_prev,
-                      pack_bfd=bool(a.pack_bfd))
+                      pack_bfd=bool(a.pack_bfd),
+                      span_shares=(tuple(float(x) for x in a.span_shares.split(",")) if a.span_shares.strip() else None),
+                      deterministic_ret=bool(a.deterministic_ret),
+                      lora_round=a.lora_round)
     tr = S.LoopSFT(model, sup, ret, cfg, out, log=log)
     if tr.warmstart_info and not a.resume:
         log({"event": "warmstart", **tr.warmstart_info})

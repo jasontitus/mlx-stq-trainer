@@ -42,6 +42,7 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
+from . import ane_teacher as AT
 from . import loop as LP
 from . import stqtrain as T
 from .packing import pack_bfd_bitset
@@ -92,6 +93,9 @@ class SFTConfig:
     prog_margin_d1: float = 0.05  # v4.1: margin below T=1 reference NLL
     prog_margin_prev: float = 0.025  # v4.1: margin below pass T-1 NLL on T >= 3 steps
     pack_bfd: bool = False  # O(1) 3-level bitset Best-Fit-Decreasing micro-batch packing when pass_tokens > 0
+    span_shares: tuple[float, float, float] | None = None  # optional (think_share, stop_share, code_share) fixed-share CE
+    deterministic_ret: bool = False  # balanced deterministic retention slot scheduling (eliminates short-trial kl=0 droughts)
+    lora_round: str = ""  # optional "trainer" or "sushi" rounding alignment via block.set_lora_round
 
 
 def pass_groups(picks, rows_per_pass, pass_tokens=0, *, bfd=False):
@@ -359,6 +363,34 @@ def row_objective(r, cfg):
         for _, e, k in spans:
             if k < cfg.stop_ce_mask_below:
                 ce_w[e - ls] = 0.0
+    if sup and cfg.span_shares is not None and spans:
+        if len(cfg.span_shares) != 3 or any(float(x) < 0.0 for x in cfg.span_shares) or sum(cfg.span_shares) <= 0.0:
+            raise ValueError(f"span_shares must be 3 non-negative numbers with positive sum, got {cfg.span_shares}")
+        active = ce_w > 0.0
+        if np.any(active):
+            is_stop = np.zeros(n, bool)
+            is_think = np.zeros(n, bool)
+            for a, e, _ in spans:
+                r_a, r_e = max(0, a - ls), e - ls
+                if 0 <= r_e < n:
+                    is_stop[r_e] = True
+                if r_a < min(n, r_e):
+                    is_think[r_a:min(n, r_e)] = True
+            is_think &= ~is_stop
+            b_think = active & is_think
+            b_stop = active & is_stop
+            b_code = active & (~is_think) & (~is_stop)
+            buckets = [(b_think, float(cfg.span_shares[0])),
+                       (b_stop, float(cfg.span_shares[1])),
+                       (b_code, float(cfg.span_shares[2]))]
+            non_empty = [(bm, sh) for bm, sh in buckets if np.any(bm) and sh > 0.0]
+            if non_empty:
+                tot_sh = sum(sh for _, sh in non_empty)
+                new_w = np.zeros(n, np.float64)
+                for bm, sh in non_empty:
+                    cnt = int(np.count_nonzero(bm))
+                    new_w[bm] = (sh / tot_sh) / cnt
+                ce_w = new_w.astype(np.float32)
     stop_mask = np.zeros(n, bool)
     for a, e, _ in spans:
         stop_mask[a - ls:e - ls] = True
@@ -412,8 +444,25 @@ class LoopSFT:
             raise ValueError(f"anchor_dropout {cfg.anchor_dropout} must be in [0, 1]")
         if int(cfg.freeze_lora_steps) < 0:
             raise ValueError(f"freeze_lora_steps {cfg.freeze_lora_steps} must be >= 0")
+        if cfg.lora_round:
+            LP.block.set_lora_round(cfg.lora_round)
+        if cfg.span_shares is not None:
+            cfg.span_shares = tuple(float(x) for x in cfg.span_shares)
+            if len(cfg.span_shares) != 3 or any(x < 0.0 for x in cfg.span_shares) or sum(cfg.span_shares) <= 0.0:
+                raise ValueError(f"span_shares must be 3 non-negative numbers with positive sum, got {cfg.span_shares}")
         self.rows_digest = rows_digest(self.sup, self.ret)
         self._cursors = {0: (0, 0)}
+        self._ane_teacher = AT.AsyncANETeacherManager(self.out)
+
+    def _is_ret_slot(self, rng, gslot: int) -> bool:
+        if not self.ret or self.cfg.ret_frac <= 0.0:
+            return False
+        if self.cfg.ret_frac >= 1.0:
+            return True
+        if self.cfg.deterministic_ret:
+            rf = float(self.cfg.ret_frac)
+            return math.floor((gslot + 1) * rf + 1e-12) > math.floor(gslot * rf + 1e-12)
+        return rng.random() < self.cfg.ret_frac
 
     # ---- data order (deterministic in (seed, step))
     def _perm(self, n, epoch, salt):
@@ -427,8 +476,8 @@ class LoopSFT:
         n_sup, n_ret = self._cursors[s0]
         for s in range(s0, step):
             rng = random.Random(self.cfg.seed * 1_000_003 + s)
-            for _ in range(self.cfg.rows_per_step):
-                if bool(self.ret) and rng.random() < self.cfg.ret_frac:
+            for j in range(self.cfg.rows_per_step):
+                if self._is_ret_slot(rng, s * self.cfg.rows_per_step + j):
                     n_ret += 1
                 else:
                     n_sup += 1
@@ -441,8 +490,8 @@ class LoopSFT:
         picks = []
         if self.cfg.indep_cursors:
             k_sup, k_ret = self._indep_counts_before(step)
-            for _ in range(self.cfg.rows_per_step):
-                use_ret = bool(self.ret) and rng.random() < self.cfg.ret_frac
+            for j in range(self.cfg.rows_per_step):
+                use_ret = self._is_ret_slot(rng, step * self.cfg.rows_per_step + j)
                 if use_ret:
                     pool, salt, k = self.ret, 2, k_ret
                     k_ret += 1
@@ -453,7 +502,7 @@ class LoopSFT:
                 picks.append(pool[int(perm[k % len(pool)])])
         else:
             for j in range(self.cfg.rows_per_step):
-                use_ret = bool(self.ret) and rng.random() < self.cfg.ret_frac
+                use_ret = self._is_ret_slot(rng, step * self.cfg.rows_per_step + j)
                 pool, salt = (self.ret, 2) if use_ret else (self.sup, 1)
                 k = step * self.cfg.rows_per_step + j
                 perm = self._perm(len(pool), k // len(pool), salt)
@@ -479,14 +528,32 @@ class LoopSFT:
             w_kl = cfg.lam_kl * (0.5 if sup else 1.0)
             want_kl = w_kl > 0 and (not sup or cfg.kl_on_all)
             thinks = bool(o["spans"])
+            am = (o["ce_w"] > 0.0) if r.get("loss_mask") is not None else None
+            ane_res = (
+                self._ane_teacher.consume_row(
+                    i,
+                    model=m,
+                    teacher=teacher,
+                    ids=ids,
+                    kl_topk=cfg.kl_topk,
+                    mlx_teacher_topk_fn=LP.teacher_topk,
+                    mlx_token_nll_fn=LP.token_nll,
+                    active_mask=am,
+                )
+                if teacher is not None
+                else None
+            )
             kl = stop = prog = None
             if want_kl or (cfg.lam_stop > 0 and thinks):
                 rel = o["rel"]
                 guard = cfg.lam_stop > 0 and thinks and self.stop_id is not None
                 gids = (self.stop_id, self.eos_id) if cfg.guard_eos else (self.stop_id,)
                 pos = np.arange(n) if guard else rel
-                idx, lp, ex = LP.teacher_topk(m, teacher[0], teacher[1], pos + ls - 1, k=cfg.kl_topk,
-                                              extra_ids=gids if guard else ())
+                if ane_res is not None and (want_kl or guard):
+                    idx, lp, ex = ane_res["idx"], ane_res["lp"], ane_res["ex"]
+                else:
+                    idx, lp, ex = LP.teacher_topk(m, teacher[0], teacher[1], pos + ls - 1, k=cfg.kl_topk,
+                                                  extra_ids=gids if guard else ())
                 if want_kl:
                     sel = mx.array(np.searchsorted(pos, rel).astype(np.int32))
                     kl = {"rel": rel, "idx": idx[sel], "lp": lp[sel], "w": w_kl}
@@ -495,8 +562,10 @@ class LoopSFT:
                 elif guard:
                     stop = {"id": self.stop_id, "mask": o["stop_mask"], "ref": ex[:, 0], "w": cfg.lam_stop}
             if sup and not cfg.control and cfg.prog_margin_w > 0.0 and teacher is not None:
-                am = (o["ce_w"] > 0.0) if r.get("loss_mask") is not None else None
-                ref_nll = LP.token_nll(m, teacher[0], teacher[1], ids, ls, active_mask=am)
+                if ane_res is not None and ane_res.get("ref_nll") is not None:
+                    ref_nll = ane_res["ref_nll"].copy()
+                else:
+                    ref_nll = LP.token_nll(m, teacher[0], teacher[1], ids, ls, active_mask=am)
                 if elide_masks is not None and elide_masks[i] is not None:
                     # Pass 0 saw un-elided anchor; don't force elided span tokens to beat un-elided d=1 token-by-token
                     em_sup = np.asarray(elide_masks[i][ls - 1:len(ids) - 1], np.float32)
@@ -520,10 +589,29 @@ class LoopSFT:
     def need_teacher(self):
         return self.cfg.lam_kl > 0 or self.cfg.lam_stop > 0 or self.cfg.prog_margin_w > 0
 
+    def need_teacher_for_rows(self, rows) -> bool:
+        """Exact per-micro-batch check: skips 16-layer teacher_states recomputation on sup-only batches when
+        kl_on_all=False, lam_stop=0 (or no think spans), and prog_margin_w=0 (or control=True)."""
+        if not self.need_teacher():
+            return False
+        cfg = self.cfg
+        for r in rows:
+            sup = r.get("kind", "sup") == "sup"
+            if not sup and cfg.lam_kl > 0:
+                return True
+            if sup and cfg.lam_kl > 0 and cfg.kl_on_all:
+                return True
+            if cfg.lam_stop > 0 and bool(row_objective(r, cfg)["spans"]):
+                return True
+            if sup and (not cfg.control) and cfg.prog_margin_w > 0.0:
+                return True
+        return False
+
     # ---- one optimizer step
     def train_step(self):
         cfg, m = self.cfg, self.m
         t0 = time.perf_counter()
+        ane_on = self._ane_teacher.begin_step(self.step, cfg, m)
         lora_frozen = bool(cfg.freeze_lora_steps > 0 and self.step < cfg.freeze_lora_steps and not cfg.control)
         drop_rng = random.Random(cfg.seed * 2_000_033 + self.step + 0x9E3779B9)
         acc, metrics, depths, carries, elides = None, [], [], [], []
@@ -560,9 +648,26 @@ class LoopSFT:
             carries.append(do_drop)
             elides.append(do_elide)
             need_prev = bool((not cfg.control) and depth >= 3 and has_sup and cfg.prog_margin_w > 0.0)
+            want_t = self.need_teacher_for_rows(rows)
+            t_hook = (
+                self._ane_teacher.prepare_microbatch(
+                    step=self.step,
+                    model=m,
+                    rows=rows,
+                    cfg=cfg,
+                    row_objective_fn=row_objective,
+                    head_chunk=LP._head_chunk_default(None),
+                    stop_id=self.stop_id,
+                    eos_id=self.eos_id,
+                )
+                if (ane_on and want_t)
+                else None
+            )
+            extra_kw = {"on_teacher_ready": t_hook} if t_hook is not None else {}
             res = m.rows_grads_fn(rows, self.none, cfg.scale, self._head(rows, metrics, elide_masks=ems),
-                                  teacher=self.need_teacher(),
-                                  force_carry=fc, carry_masks=cms, elide_masks=ems, prev_pass=need_prev)
+                                  teacher=want_t,
+                                  force_carry=fc, carry_masks=cms, elide_masks=ems, prev_pass=need_prev,
+                                  **extra_kw)
             for _, info in res:
                 if info["route_flips_recompute"]:
                     raise RuntimeError("router replay mismatch on recompute")
@@ -686,6 +791,8 @@ class LoopSFT:
         if spec != self.m.spec:
             raise ValueError(f"{d}: loop spec {spec} != {self.m.spec}")
         saved, now = st.get("cfg") or {}, asdict(self.cfg)
+        if saved.get("span_shares") is not None:
+            saved["span_shares"] = tuple(float(x) for x in saved["span_shares"])
         saved = {**{k: v for k, v in asdict(SFTConfig()).items() if k not in saved}, **saved}  # fields added later
         diff = {k: (saved.get(k), now.get(k)) for k in sorted(set(saved) | set(now)) if saved.get(k) != now.get(k)}
         if diff:  # e.g. the control resumed without --control would silently train a hybrid
@@ -705,15 +812,18 @@ class LoopSFT:
         return st
 
     def run(self, until, *, ckpt_every=100, on_step=None):
-        while self.step < until:
-            rec = self.train_step()
-            self.log(rec)
-            # checkpoint BEFORE on_step (val / probe val, up to ~45 min): benchmarks can start on it at once, and a crash
-            # or stop during the val never loses the step's weights (the val does not change them)
-            if self.step % ckpt_every == 0 or self.step == until:
-                self.log({"event": "ckpt", "step": self.step, "dir": str(self.save())})
-            if on_step:
-                on_step(rec)
+        try:
+            while self.step < until:
+                rec = self.train_step()
+                self.log(rec)
+                # checkpoint BEFORE on_step (val / probe val, up to ~45 min): benchmarks can start on it at once, and a crash
+                # or stop during the val never loses the step's weights (the val does not change them)
+                if self.step % ckpt_every == 0 or self.step == until:
+                    self.log({"event": "ckpt", "step": self.step, "dir": str(self.save())})
+                if on_step:
+                    on_step(rec)
+        finally:
+            self._ane_teacher.close()
 
 
 def val_nll(model, rows, depths, scale=2.0, batch=2, *, zero_gates=False, batch_tokens=0, ablate=None,
@@ -794,6 +904,66 @@ def val_nll_multi(model, rows, depths, scale=2.0, batch=2, *, batch_tokens=0,
                     continue
                 vals[k].append(float(-np.mean(lp)))
     return {k: (float(np.mean(v)) if v else None) for k, v in vals.items()}
+
+
+def val_nll_split(model, rows, depths=(1,), scale=2.0, batch=2, *, batch_tokens=0, control_t1=False, pack_bfd=False):
+    """Per-depth validation NLL split into overall `nll`, `think_nll`, `stop_nll` (on `</think>` targets),
+    and `code_nll` (post-`</think>` assistant output), preventing 90%+ `<think>` tokens from masking code/stop gains."""
+    out, none = {}, {L: {} for L in model.layers}
+    keep, keep_ctl = model.passes, model.control
+    if control_t1:
+        model.control = True
+        depths = [1]
+    try:
+        for t in depths:
+            model.passes = int(t)
+            all_vals, think_vals, stop_vals, code_vals = [], [], [], []
+            code_toks, total_toks = 0, 0
+            for grp in pass_groups(rows, batch, batch_tokens, bfd=pack_bfd):
+                for r, lp in zip(grp, model.logprobs_batched(grp, none, scale)):
+                    lp = np.asarray(lp, np.float64)
+                    ls = int(r["loss_start"])
+                    n = len(lp)
+                    active = np.ones(n, bool) if r.get("loss_mask") is None else np.asarray(r["loss_mask"][ls:], bool)
+                    if not np.any(active):
+                        continue
+                    spans = (
+                        [(int(a), int(b)) for a, b in (r.get("think_spans") or [])]
+                        if r.get("loss_mask") is not None
+                        else ([] if r.get("think_end") is None else [(ls, int(r["think_end"]))])
+                    )
+                    is_stop = np.zeros(n, bool)
+                    is_think = np.zeros(n, bool)
+                    for a, e in spans:
+                        ra, re = max(0, a - ls), e - ls
+                        if 0 <= re < n:
+                            is_stop[re] = True
+                        if ra < min(n, re):
+                            is_think[ra:min(n, re)] = True
+                    is_think &= ~is_stop
+                    m_think = active & is_think
+                    m_stop = active & is_stop
+                    m_code = active & (~is_think) & (~is_stop)
+                    all_vals.append(float(-np.mean(lp[active])))
+                    if np.any(m_think):
+                        think_vals.append(float(-np.mean(lp[m_think])))
+                    if np.any(m_stop):
+                        stop_vals.append(float(-np.mean(lp[m_stop])))
+                    if np.any(m_code):
+                        code_vals.append(float(-np.mean(lp[m_code])))
+                    code_toks += int(np.count_nonzero(m_code))
+                    total_toks += int(np.count_nonzero(active))
+            out[int(t)] = {
+                "nll": float(np.mean(all_vals)) if all_vals else None,
+                "think_nll": float(np.mean(think_vals)) if think_vals else None,
+                "stop_nll": float(np.mean(stop_vals)) if stop_vals else None,
+                "code_nll": float(np.mean(code_vals)) if code_vals else None,
+                "code_token_frac": (code_toks / total_toks) if total_toks > 0 else 0.0,
+            }
+    finally:
+        model.passes = keep
+        model.control = keep_ctl
+    return out
 
 
 def estimate(times, steps):

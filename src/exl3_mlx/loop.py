@@ -42,7 +42,7 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
-from . import block
+from . import block, cpu_fastpath
 from . import stqtrain as T
 from .block import Layer
 from .hc import final_collapse
@@ -897,6 +897,23 @@ class StemHostCache:
         self._evict(protect=key)
         return True
 
+    def attach_s0(self, key, s0_h, s0_pre, sel_p0) -> bool:
+        rec = self._od.get(key)
+        if rec is None:
+            return False
+        add = _host_nbytes(s0_h) + _host_nbytes(s0_pre) + _host_nbytes(sel_p0)
+        cur = _stem_rec_bytes(rec)
+        old_add = _host_nbytes(rec.get("s0_h")) + _host_nbytes(rec.get("s0_pre")) + _host_nbytes(rec.get("sel_p0"))
+        if cur - old_add + add > self.budget_bytes:
+            return False
+        rec["s0_h"] = s0_h
+        rec["s0_pre"] = s0_pre
+        rec["sel_p0"] = sel_p0
+        self._bytes += add - old_add
+        self._od.move_to_end(key)
+        self._evict(protect=key)
+        return True
+
     def attach_teacher(self, key, teacher_h, teacher_pre) -> bool:
         rec = self._od.get(key)
         if rec is None:
@@ -970,7 +987,7 @@ class LoopModel(T.Model):
         return self._stem_cache.stats()
 
     def _can_use_stem_cache(self, comp) -> bool:
-        return bool(self.stem and (not self.control) and comp is None and self._stem_cache.enabled)
+        return bool(self.stem and comp is None and self._stem_cache.enabled)
 
     @classmethod
     def from_parts(cls, spec, *, cfg, layers, weights, head, norm, load_row, boundary=20, spec_layers=(),
@@ -1028,22 +1045,28 @@ class LoopModel(T.Model):
 
     # ---- stem host-RAM cache resolution
     def _run_frozen_stack(self, layers, hs, pres, state, scale):
-        for L in layers:
+        layer_list = list(layers)
+        for idx_l, L in enumerate(layer_list):
+            nxt_l = layer_list[idx_l + 1] if idx_l + 1 < len(layer_list) else None
+            cpu_fastpath.maybe_prefetch_qmm_layer(self.weights, nxt_l)
             layer = Layer(self.weights[L], scale, keep_ffn_side=False, keep_attn_side=False)
             hs, pres, _ = layer.forward(hs, pres, {}, state)
         return hs, pres
 
-    def _resolve_stem_batch(self, rows, scale, *, need_teacher=False):
-        """Resolve invariant stem-mode frozen prefix (state, anchor, sel0, s0, sel_p0, optional teacher)
+    def _resolve_stem_batch(self, rows, scale, *, need_teacher=False, need_s0=True):
+        """Resolve invariant stem-mode frozen prefix (state, anchor, sel0, optional s0/sel_p0, optional teacher)
         for `rows` using self._stem_cache. Handles full hits, partial hit/miss batches, duplicate rows,
-        lazy teacher coda upgrades, and rows exceeding the cache budget."""
+        control-mode anchor-only caching (skipping L21..23 with 0.0 bit error), lazy s0/teacher upgrades,
+        and rows exceeding the cache budget."""
         cache = self._stem_cache
         keys = [_stem_row_key(r) for r in rows]
         resolved = {}
+        want_s0 = bool(need_s0 or need_teacher)
 
         stem_miss_keys, stem_miss_rows = [], []
+        s0_miss_keys = []
         teacher_miss_keys = []
-        seen_stem_miss, seen_teacher_miss = set(), set()
+        seen_stem_miss, seen_s0_miss, seen_teacher_miss = set(), set(), set()
 
         for r, k in zip(rows, keys):
             rec = cache.get(k)
@@ -1065,12 +1088,15 @@ class LoopModel(T.Model):
                         "anchor_h": _host_to_mx(rec["anchor_h"]),
                         "anchor_pre": _host_to_mx(rec["anchor_pre"]),
                         "sel0": _host_to_mx(rec["sel0"]),
-                        "s0_h": _host_to_mx(rec["s0_h"]),
-                        "s0_pre": _host_to_mx(rec["s0_pre"]),
-                        "sel_p0": _host_to_mx(rec["sel_p0"]),
-                        "teacher_h": _host_to_mx(rec["teacher_h"]) if rec["teacher_h"] is not None else None,
-                        "teacher_pre": _host_to_mx(rec["teacher_pre"]) if rec["teacher_pre"] is not None else None,
+                        "s0_h": _host_to_mx(rec["s0_h"]) if rec.get("s0_h") is not None else None,
+                        "s0_pre": _host_to_mx(rec["s0_pre"]) if rec.get("s0_pre") is not None else None,
+                        "sel_p0": _host_to_mx(rec["sel_p0"]) if rec.get("sel_p0") is not None else None,
+                        "teacher_h": _host_to_mx(rec["teacher_h"]) if rec.get("teacher_h") is not None else None,
+                        "teacher_pre": _host_to_mx(rec["teacher_pre"]) if rec.get("teacher_pre") is not None else None,
                     }
+                if want_s0 and resolved[k]["s0_h"] is None and k not in seen_s0_miss:
+                    seen_s0_miss.add(k)
+                    s0_miss_keys.append(k)
                 if need_teacher:
                     if resolved[k]["teacher_h"] is not None:
                         cache.teacher_hits += 1
@@ -1084,18 +1110,25 @@ class LoopModel(T.Model):
             hs, pres, st = self._load_rows(stem_miss_rows, None)
             hs, pres = self._run_frozen_stack(self.prelude, hs, pres, st, scale)
             anc_h, anc_p, sel0 = hs, pres, list(st["selected"])
-            st["selected"] = list(sel0)
-            s0_h, s0_p = self._run_frozen_stack(self.core, anc_h, anc_p, st, scale)
-            sel_p0 = list(st["selected"])
+            if want_s0:
+                st["selected"] = list(sel0)
+                s0_h, s0_p = self._run_frozen_stack(self.core, anc_h, anc_p, st, scale)
+                sel_p0 = list(st["selected"])
+            else:
+                s0_h = s0_p = sel_p0 = None
             if need_teacher:
                 st["selected"] = list(sel_p0)
                 th, tp = self._run_frozen_stack(self.coda, s0_h, s0_p, st, scale)
                 mx.eval(*st["shared_kv"], *st["index_keys"], *st["candidates"],
                         *anc_h, *anc_p, *sel0, *s0_h, *s0_p, *sel_p0, *th, *tp)
-            else:
+            elif want_s0:
                 th = tp = None
                 mx.eval(*st["shared_kv"], *st["index_keys"], *st["candidates"],
                         *anc_h, *anc_p, *sel0, *s0_h, *s0_p, *sel_p0)
+            else:
+                th = tp = None
+                mx.eval(*st["shared_kv"], *st["index_keys"], *st["candidates"],
+                        *anc_h, *anc_p, *sel0)
             for j, k in enumerate(stem_miss_keys):
                 live = {
                     "shared_kv": st["shared_kv"][j],
@@ -1104,9 +1137,9 @@ class LoopModel(T.Model):
                     "anchor_h": anc_h[j],
                     "anchor_pre": anc_p[j],
                     "sel0": sel0[j],
-                    "s0_h": s0_h[j],
-                    "s0_pre": s0_p[j],
-                    "sel_p0": sel_p0[j],
+                    "s0_h": s0_h[j] if s0_h is not None else None,
+                    "s0_pre": s0_p[j] if s0_p is not None else None,
+                    "sel_p0": sel_p0[j] if sel_p0 is not None else None,
                     "teacher_h": th[j] if th is not None else None,
                     "teacher_pre": tp[j] if tp is not None else None,
                 }
@@ -1118,13 +1151,35 @@ class LoopModel(T.Model):
                     "anchor_h": _mx_to_host(live["anchor_h"]),
                     "anchor_pre": _mx_to_host(live["anchor_pre"]),
                     "sel0": _mx_to_host(live["sel0"]),
-                    "s0_h": _mx_to_host(live["s0_h"]),
-                    "s0_pre": _mx_to_host(live["s0_pre"]),
-                    "sel_p0": _mx_to_host(live["sel_p0"]),
+                    "s0_h": _mx_to_host(live["s0_h"]) if live["s0_h"] is not None else None,
+                    "s0_pre": _mx_to_host(live["s0_pre"]) if live["s0_pre"] is not None else None,
+                    "sel_p0": _mx_to_host(live["sel_p0"]) if live["sel_p0"] is not None else None,
                     "teacher_h": _mx_to_host(live["teacher_h"]) if live["teacher_h"] is not None else None,
                     "teacher_pre": _mx_to_host(live["teacher_pre"]) if live["teacher_pre"] is not None else None,
                 }
                 cache.put(k, rec)
+
+        if s0_miss_keys:
+            st_s0 = {
+                "shared_kv": [resolved[k]["shared_kv"] for k in s0_miss_keys],
+                "index_keys": [resolved[k]["index_keys"] for k in s0_miss_keys],
+                "candidates": [resolved[k]["candidates"] for k in s0_miss_keys],
+                "selected": [resolved[k]["sel0"] for k in s0_miss_keys],
+            }
+            s0_h, s0_p = self._run_frozen_stack(
+                self.core,
+                [resolved[k]["anchor_h"] for k in s0_miss_keys],
+                [resolved[k]["anchor_pre"] for k in s0_miss_keys],
+                st_s0,
+                scale,
+            )
+            sel_p0_lazy = list(st_s0["selected"])
+            mx.eval(*s0_h, *s0_p, *sel_p0_lazy)
+            for j, k in enumerate(s0_miss_keys):
+                resolved[k]["s0_h"] = s0_h[j]
+                resolved[k]["s0_pre"] = s0_p[j]
+                resolved[k]["sel_p0"] = sel_p0_lazy[j]
+                cache.attach_s0(k, _mx_to_host(s0_h[j]), _mx_to_host(s0_p[j]), _mx_to_host(sel_p0_lazy[j]))
 
         if teacher_miss_keys:
             st_t = {
@@ -1154,8 +1209,12 @@ class LoopModel(T.Model):
         }
         anchor = ([resolved[k]["anchor_h"] for k in keys], [resolved[k]["anchor_pre"] for k in keys])
         sel0_out = [resolved[k]["sel0"] for k in keys]
-        s0 = ([resolved[k]["s0_h"] for k in keys], [resolved[k]["s0_pre"] for k in keys])
-        sel_p0_out = [resolved[k]["sel_p0"] for k in keys]
+        s0 = (
+            ([resolved[k]["s0_h"] for k in keys], [resolved[k]["s0_pre"] for k in keys])
+            if want_s0
+            else None
+        )
+        sel_p0_out = [resolved[k]["sel_p0"] for k in keys] if want_s0 else None
         teacher = (
             ([resolved[k]["teacher_h"] for k in keys], [resolved[k]["teacher_pre"] for k in keys])
             if need_teacher
@@ -1165,7 +1224,7 @@ class LoopModel(T.Model):
 
     # ---- chain
     def _forward_rows(self, hs, pres, state, lora, scale, keep, *, force_carry=False,
-                      carry_masks=None, elide_masks=None, stem_precomputed=None):
+                      carry_masks=None, elide_masks=None, stem_precomputed=None, anchor_precomputed=None):
         """Layer-major looped chain over a sub-batch. Returns (h_last, pre_last, ctx); ctx holds the stores of the
         trainable visits (keep=True), the anchor, every pass's input s_{p-1}, and s_0 with its selection state (the T = 1
         teacher's start)."""
@@ -1195,8 +1254,16 @@ class LoopModel(T.Model):
             start_p = 1
             if cd_at == 0:
                 cd_ref = hs
+        elif anchor_precomputed is not None:
+            anchor, sel0 = anchor_precomputed
+            hs, pres = anchor
+            state["selected"] = list(sel0)
+            s0 = sel_p0 = None
+            start_p = 0
         else:
-            for L in self.prelude:
+            for idx_l, L in enumerate(self.prelude):
+                nxt_l = self.prelude[idx_l + 1] if idx_l + 1 < len(self.prelude) else (self.core[0] if self.core else None)
+                cpu_fastpath.maybe_prefetch_qmm_layer(self.weights, nxt_l)
                 hs, pres = run(L, 0, "prelude", hs, pres)
             anchor = (hs, pres)
             sel0 = list(state["selected"])  # the selection the core's first layer read on pass 0
@@ -1214,7 +1281,14 @@ class LoopModel(T.Model):
                       for r in range(len(hs))]
                 pres = anchor[1]
                 state["selected"] = list(sel0)
-            for L in self.core:
+            for idx_c, L in enumerate(self.core):
+                if idx_c + 1 < len(self.core):
+                    nxt_c = self.core[idx_c + 1]
+                elif p == self.passes - 1 and self.coda:
+                    nxt_c = self.coda[0]
+                else:
+                    nxt_c = self.core[0] if (p + 1 < self.passes and self.core) else None
+                cpu_fastpath.maybe_prefetch_qmm_layer(self.weights, nxt_c)
                 hs, pres = run(L, p, "core", hs, pres)
             if p == 0:
                 s0, sel_p0 = (hs, pres), list(state["selected"])
@@ -1224,7 +1298,9 @@ class LoopModel(T.Model):
                 cd_ref = hs
         if cd_ref is not None:  # the coda reads the extrapolated streams; its collapse weights stay the last pass's
             hs = [loop_cd(h, r, self.loop_cd_omega) for h, r in zip(hs, cd_ref)]
-        for L in self.coda:
+        for idx_l, L in enumerate(self.coda):
+            nxt_l = self.coda[idx_l + 1] if idx_l + 1 < len(self.coda) else None
+            cpu_fastpath.maybe_prefetch_qmm_layer(self.weights, nxt_l)
             hs, pres = run(L, 0, "coda", hs, pres)
         return hs, pres, {"visits": visits, "anchor": anchor, "m_prev": m_prev, "s0": s0, "sel_p0": sel_p0,
                           "s_prev": s_prev, "sel_prev": sel_prev, "sel0": sel0, "passes": self.passes,
@@ -1237,12 +1313,16 @@ class LoopModel(T.Model):
         if self.control:  # the control's pass 0 carries adapters: recompute the stock core from the anchor
             hs, pres = ctx["anchor"]
             state["selected"] = list(ctx["sel0"])
-            for L in self.core:
+            for idx_c, L in enumerate(self.core):
+                nxt_c = self.core[idx_c + 1] if idx_c + 1 < len(self.core) else (self.coda[0] if self.coda else None)
+                cpu_fastpath.maybe_prefetch_qmm_layer(self.weights, nxt_c)
                 hs, pres, _ = Layer(self.weights[L], scale, keep_ffn_side=False).forward(hs, pres, {}, state)
         else:
             hs, pres = ctx["s0"]
             state["selected"] = list(ctx["sel_p0"])
-        for L in self.coda:
+        for idx_l, L in enumerate(self.coda):
+            nxt_l = self.coda[idx_l + 1] if idx_l + 1 < len(self.coda) else None
+            cpu_fastpath.maybe_prefetch_qmm_layer(self.weights, nxt_l)
             layer = Layer(self.weights[L], scale, keep_ffn_side=False)
             hs, pres, _ = layer.forward(hs, pres, {} if self.stem else lora[L], state)
         return hs, pres
@@ -1253,7 +1333,9 @@ class LoopModel(T.Model):
             return None, None
         hs, pres = ctx["s_prev"]
         state["selected"] = list(ctx["sel_prev"])
-        for L in self.coda:
+        for idx_l, L in enumerate(self.coda):
+            nxt_l = self.coda[idx_l + 1] if idx_l + 1 < len(self.coda) else None
+            cpu_fastpath.maybe_prefetch_qmm_layer(self.weights, nxt_l)
             layer = Layer(self.weights[L], scale, keep_ffn_side=False)
             hs, pres, _ = layer.forward(hs, pres, self._role_lora(lora, L, 0, "coda"), state)
         return hs, pres
@@ -1285,6 +1367,8 @@ class LoopModel(T.Model):
             L, p_, role_, hs, pres, store, layer = visits[idx[0]]
             if (role_, p_) != (role, p):
                 raise AssertionError(f"backward visit order: got {role_}/{p_}, expected {role}/{p}")
+            nxt_visit_l = visits[idx[0] - 1][0] if idx[0] - 1 >= 0 and visits[idx[0] - 1] is not None else None
+            cpu_fastpath.maybe_prefetch_qmm_layer(self.weights, nxt_visit_l)
             visits[idx[0]] = None
             d_h, d_p, rg = layer.backward(hs, pres, self._role_lora(lora, L, p, role), state, store, d_out, d_pre,
                                           per_row=True)
@@ -1292,48 +1376,53 @@ class LoopModel(T.Model):
                 self._acc_grad(per[r], lg[r], L, p, role, g)
             return d_h, d_p
 
-        if self._trainable("coda", 0):
-            for _ in self.coda:
-                d_out, d_pre = back("coda", 0, d_out, d_pre)
-        da_h, da_pre = [None] * n, [None] * n
-        for p in reversed(range(passes)):
-            if stem and p == 0 and not self.control:
-                break
-            for _ in self.core:
-                d_out, d_pre = back("core", p, d_out, d_pre)
-            if not stem:
-                for r in range(n):  # pass p's input pre_lag is the anchor's
-                    da_pre[r] = d_pre[r] if da_pre[r] is None else da_pre[r] + d_pre[r]
-            if p == 0:
-                for r in range(n):
-                    da_h[r] = d_out[r] if da_h[r] is None else da_h[r] + d_out[r]
-                break
-            q = self._q(p)
-            e = self.loop["entry"][q]
-            fc = bool(ctx.get("force_carry", False))
-            cms = ctx.get("carry_masks")
-            ems = ctx.get("elide_masks")
-            drm = bool(self.spec.delta_rms_match)
-            m_prev_p = ctx["m_prev"].pop(p)
-            d_prev = []
-            for r in range(n):
-                dah, dsr, gp = entry_vjp(anchor_h[r], m_prev_p[r], e, d_out[r],
-                                         force_carry=fc, delta_rms_match=drm,
-                                         carry_mask=None if cms is None else cms[r],
-                                         elide_mask=None if ems is None else ems[r])
+        with cpu_fastpath.cpu_lora_dw_session() as dw_sess:
+            if self._trainable("coda", 0):
+                for _ in self.coda:
+                    d_out, d_pre = back("coda", 0, d_out, d_pre)
+            da_h, da_pre = [None] * n, [None] * n
+            for p in reversed(range(passes)):
+                if stem and p == 0 and not self.control:
+                    break
+                for _ in self.core:
+                    d_out, d_pre = back("core", p, d_out, d_pre)
                 if not stem:
-                    da_h[r] = dah if da_h[r] is None else da_h[r] + dah
-                lg[r]["entry"][q] = _add(lg[r]["entry"].get(q), gp)
-                d_prev.append(dsr)
-            del m_prev_p
-            if stem and p == 1:
-                break  # s_0 and the anchor are detached
-            d_out, d_pre = d_prev, None  # pass p-1's last ffn_pre feeds nothing (every pass reads the anchor's pre)
-        if not stem:
-            d_out, d_pre = da_h, da_pre
-            mx.eval(*d_out, *d_pre)
-            for _ in self.prelude:
-                d_out, d_pre = back("prelude", 0, d_out, d_pre)
+                    for r in range(n):  # pass p's input pre_lag is the anchor's
+                        da_pre[r] = d_pre[r] if da_pre[r] is None else da_pre[r] + d_pre[r]
+                if p == 0:
+                    for r in range(n):
+                        da_h[r] = d_out[r] if da_h[r] is None else da_h[r] + d_out[r]
+                    break
+                q = self._q(p)
+                e = self.loop["entry"][q]
+                fc = bool(ctx.get("force_carry", False))
+                cms = ctx.get("carry_masks")
+                ems = ctx.get("elide_masks")
+                drm = bool(self.spec.delta_rms_match)
+                m_prev_p = ctx["m_prev"].pop(p)
+                d_prev = []
+                for r in range(n):
+                    dah, dsr, gp = entry_vjp(anchor_h[r], m_prev_p[r], e, d_out[r],
+                                             force_carry=fc, delta_rms_match=drm,
+                                             carry_mask=None if cms is None else cms[r],
+                                             elide_mask=None if ems is None else ems[r])
+                    if not stem:
+                        da_h[r] = dah if da_h[r] is None else da_h[r] + dah
+                    lg[r]["entry"][q] = _add(lg[r]["entry"].get(q), gp)
+                    d_prev.append(dsr)
+                del m_prev_p
+                if stem and p == 1:
+                    break  # s_0 and the anchor are detached
+                d_out, d_pre = d_prev, None  # pass p-1's last ffn_pre feeds nothing (every pass reads the anchor's pre)
+            if not stem:
+                d_out, d_pre = da_h, da_pre
+                mx.eval(*d_out, *d_pre)
+                for _ in self.prelude:
+                    d_out, d_pre = back("prelude", 0, d_out, d_pre)
+        if dw_sess is not None:
+            dw_sess.join()
+            per = cpu_fastpath.materialize_deferred_tree(per)
+            lg = cpu_fastpath.materialize_deferred_tree(lg)
         if idx[0] != 0:
             raise AssertionError(f"backward left {idx[0]} visits")
         return per, lg
@@ -1362,6 +1451,14 @@ class LoopModel(T.Model):
         """Forward-only (h_last, pre_last) per row, layer-major (the eval scorer's entry point)."""
         comp = self._comp_for(lora, scale)
         if self._can_use_stem_cache(comp):
+            if self.control:
+                state, anchor, sel0, _, _, _ = self._resolve_stem_batch(
+                    rows, scale, need_teacher=False, need_s0=False
+                )
+                hs, pres, _ = self._forward_rows(
+                    None, None, state, lora, scale, keep=False, anchor_precomputed=(anchor, sel0)
+                )
+                return hs, pres
             need_t = self.passes == 1
             state, anchor, sel0, s0, sel_p0, t_pair = self._resolve_stem_batch(rows, scale, need_teacher=need_t)
             if need_t:
@@ -1403,7 +1500,10 @@ class LoopModel(T.Model):
 
         def run_stack(layers, hs_in, pres_in, lora_map):
             h_cur, p_cur = hs_in, pres_in
-            for L in layers:
+            layer_list = list(layers)
+            for idx_l, L in enumerate(layer_list):
+                nxt_l = layer_list[idx_l + 1] if idx_l + 1 < len(layer_list) else None
+                cpu_fastpath.maybe_prefetch_qmm_layer(self.weights, nxt_l)
                 layer = Layer(self.weights[L], scale, keep_ffn_side=False, keep_attn_side=False)
                 h_cur, p_cur, _ = layer.forward(h_cur, p_cur, lora_map.get(L, {}), state)
             return h_cur, p_cur
@@ -1486,17 +1586,31 @@ class LoopModel(T.Model):
         return res
 
     def rows_grads_fn(self, rows, lora, scale, head_fn, *, teacher=False, force_carry=False,
-                      carry_masks=None, elide_masks=None, prev_pass=False):
+                      carry_masks=None, elide_masks=None, prev_pass=False, on_teacher_ready=None):
         """Generic looped rows_grads: head_fn(i, h, pre, teacher_state_or_None) -> (d h, d pre, info) per row.
         Returns [(LoRA grads, info)] in row order with info['loop_grads'] = {flat key: fp32}."""
         comp = self._comp_for(lora, scale)
         if self._can_use_stem_cache(comp):
-            state, anchor, sel0, s0, sel_p0, t_pair = self._resolve_stem_batch(rows, scale, need_teacher=teacher)
-            hs, pres, ctx = self._forward_rows(
-                None, None, state, lora, scale, keep=True, force_carry=force_carry,
-                carry_masks=carry_masks, elide_masks=elide_masks,
-                stem_precomputed=(anchor, sel0, s0, sel_p0),
-            )
+            if self.control:
+                state, anchor, sel0, _, _, t_pair = self._resolve_stem_batch(
+                    rows, scale, need_teacher=teacher, need_s0=teacher
+                )
+                if teacher and t_pair is not None and on_teacher_ready is not None:
+                    on_teacher_ready(t_pair)
+                hs, pres, ctx = self._forward_rows(
+                    None, None, state, lora, scale, keep=True, force_carry=force_carry,
+                    carry_masks=carry_masks, elide_masks=elide_masks,
+                    anchor_precomputed=(anchor, sel0),
+                )
+            else:
+                state, anchor, sel0, s0, sel_p0, t_pair = self._resolve_stem_batch(rows, scale, need_teacher=teacher)
+                if teacher and t_pair is not None and on_teacher_ready is not None:
+                    on_teacher_ready(t_pair)
+                hs, pres, ctx = self._forward_rows(
+                    None, None, state, lora, scale, keep=True, force_carry=force_carry,
+                    carry_masks=carry_masks, elide_masks=elide_masks,
+                    stem_precomputed=(anchor, sel0, s0, sel_p0),
+                )
             if not ctx["visits"]:
                 raise ValueError("nothing to train at this depth (stem mode at T = 1)")
             th, tp = t_pair if teacher else (None, None)

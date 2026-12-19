@@ -971,6 +971,12 @@ def main():
         prev = mx.set_cache_limit(int(a.mlx_cache_limit_gb) << 30)
         cache_rec = {"limit_bytes": int(a.mlx_cache_limit_gb) << 30, "previous_limit_bytes": int(prev)}
     tier = require_tier_a()
+    if os.environ.get("EXL3_AUTO_ACCEL", "0") == "1":
+        from exl3_mlx import apple_silicon_profile
+        apple_silicon_profile.apply_recommended_accel_env(total_moe_layers=len(T.LAYERS))
+    if os.environ.get("EXL3_METAL_XRAY_FAST", "0") == "1":
+        from exl3_mlx import stq_metal_xray
+        stq_metal_xray.install()
     if not a.no_power_check:
         why = power.preflight()
         if why:

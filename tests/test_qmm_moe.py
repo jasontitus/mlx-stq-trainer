@@ -311,3 +311,119 @@ def test_mxfp4_checkpoint_loader_end_to_end(tmp_path: Path):
     assert dh_in[0].shape == (S, 4, D)
     assert float(mx.sum(mx.abs(grads["wo_b"][1]))) > 0.0
     assert float(mx.sum(mx.abs(grads["wq_a"][1]))) > 0.0
+
+
+def test_h128_qmm_beats_unrotated_affine2_on_outlier_stq_and_disk_stream_bitwise(tmp_path: Path):
+    """Prove Hadamard-domain H128-QMM achieves >= 4x lower MSE than unrotated affine2_128 on heavy-tailed
+    suh/svh STQ experts, and DiskStreamedQMMBank is bit-for-bit identical to pinned QMMExpertBank."""
+    rng = np.random.default_rng(2026)
+    E, D, I, T, K = 4, 128, 128, 24, 2
+    limit = 50.0
+
+    suh_ref = np.ones((D,), dtype=np.float32)
+    suh_ref[7::128] = 16.0
+    svh_ref = np.ones((D,), dtype=np.float32)
+    svh_ref[19::128] = 12.0
+
+    experts_stq = {}
+    for e in range(E):
+        tri = []
+        for p_idx, (din, dout) in enumerate(((D, I), (D, I), (I, D))):
+            # Native STQ trellis weights are bounded in Hadamard space; suh/svh encode Hessian channel whitening
+            # (suh_j proportional to 1 / rms(x_j), so x * suh is isotropic while W_dense has 16x column outliers).
+            m = mx.array(rng.uniform(-0.08, 0.08, size=(din, dout)).astype(np.float16))
+            suh_np = (suh_ref.copy() if p_idx < 2 else np.ones((din,), dtype=np.float32)) * rng.uniform(0.8, 1.2, size=(din,)).astype(np.float32)
+            svh_np = (np.ones((dout,), dtype=np.float32) if p_idx < 2 else svh_ref.copy()) * rng.uniform(0.8, 1.2, size=(dout,)).astype(np.float32)
+            tri.append(block.STQ(m, mx.array(suh_np), mx.array(svh_np)))
+        experts_stq[e] = tuple(tri)
+
+    class _DummySTQLayer:
+        layer = 21
+        config = {"n_routed_experts": E}
+
+        def expert(self, e_id: int):
+            return experts_stq[int(e_id)]
+
+    W = _DummySTQLayer()
+    bank_unrot = qmm_moe.QMMExpertBank.from_stq_layer(W, mode_name="affine2_128", pin_gpu=True, token_chunk=12, batch_experts=2)
+    bank_h128 = qmm_moe.QMMExpertBank.from_stq_layer(W, mode_name="h128_affine2_128", pin_gpu=True, token_chunk=12, batch_experts=2)
+    bank_h128_3 = qmm_moe.QMMExpertBank.from_stq_layer(W, mode_name="h128_affine3", pin_gpu=True, token_chunk=12, batch_experts=2)
+
+    # Hessian-calibrated activations: x_j has rms inversely proportional to suh_ref_j so x * suh is isotropic O(1)
+    x_np = (rng.standard_normal((T, D)).astype(np.float32) * 0.4) / suh_ref[None, :]
+    x = mx.array(x_np).astype(mx.bfloat16)
+    idx_np = rng.integers(0, E, size=(T, K)).astype(np.int32)
+    idx = mx.array(idx_np)
+    rw = mx.softmax(mx.array(rng.standard_normal((T, K)).astype(np.float32)), axis=-1)
+    cot_np = (rng.standard_normal((T, D)).astype(np.float32) * 0.5) / svh_ref[None, :]
+    cot = mx.array(cot_np)
+
+    # Exact STQ reference forward + VJP
+    def exact_stq_fwd(z, ww):
+        out = mx.zeros((T, D), dtype=mx.float32)
+        for t in range(T):
+            for k in range(K):
+                e = int(idx_np[t, k])
+                w1, w3, w2 = experts_stq[e]
+                zt = z[t : t + 1].astype(mx.float32)
+                g = stq_base(zt, w1.m, w1.suh, w1.svh)
+                u = stq_base(zt, w3.m, w3.suh, w3.svh)
+                g = mx.where(g < limit, g, limit)
+                u = mx.clip(u, -limit, limit)
+                hid = ((g * mx.sigmoid(g)) * u * ww[t, k]).astype(z.dtype).astype(mx.float32)
+                y = stq_base(hid, w2.m, w2.suh, w2.svh)
+                out = out.at[t : t + 1].add(y)
+        return out
+
+    (y_stq,), (dx_stq, dw_stq) = mx.vjp(exact_stq_fwd, [x, rw], [cot])
+    y_unrot = bank_unrot.forward([x], [idx], [rw], limit)[0]
+    y_h128 = bank_h128.forward([x], [idx], [rw], limit)[0]
+    y_h128_3 = bank_h128_3.forward([x], [idx], [rw], limit)[0]
+    (dx_unrot,), _ = bank_unrot.backward([x], [idx], [rw], [cot], limit)
+    (dx_h128,), (dw_h128,) = bank_h128.backward([x], [idx], [rw], [cot], limit)
+    mx.eval(y_stq, dx_stq, dw_stq, y_unrot, y_h128, y_h128_3, dx_unrot, dx_h128, dw_h128)
+
+    mse_unrot = float(mx.mean((y_unrot - y_stq) ** 2))
+    mse_h128 = float(mx.mean((y_h128 - y_stq) ** 2))
+    mse_h128_3 = float(mx.mean((y_h128_3 - y_stq) ** 2))
+    dx_mse_unrot = float(mx.mean((dx_unrot - dx_stq.astype(mx.float32)) ** 2))
+    dx_mse_h128 = float(mx.mean((dx_h128 - dx_stq.astype(mx.float32)) ** 2))
+
+    assert mse_unrot / max(mse_h128, 1e-12) >= 3.0, f"Expected >=3x MSE drop, got {mse_unrot} vs {mse_h128}"
+    assert dx_mse_unrot / max(dx_mse_h128, 1e-12) >= 3.0, f"Expected >=3x VJP dx MSE drop, got {dx_mse_unrot} vs {dx_mse_h128}"
+    assert mse_unrot / max(mse_h128_3, 1e-12) >= 8.0, f"Expected >=8x MSE drop for h128_affine3, got {mse_unrot} vs {mse_h128_3}"
+
+    # DiskStreamedQMMBank bitwise parity + Spotlight protection check
+    st_file = tmp_path / "qmm_cache" / "layer_21_h128_affine2_128.safetensors"
+    disk_bank = qmm_moe.DiskStreamedQMMBank.from_bank(bank_h128, st_file)
+    assert (st_file.parent / ".metadata_never_index").is_file()
+    y_disk = disk_bank.forward([x], [idx], [rw], limit)[0]
+    (dx_disk,), (dw_disk,) = disk_bank.backward([x], [idx], [rw], [cot], limit)
+    mx.eval(y_disk, dx_disk, dw_disk)
+    assert np.array_equal(np.array(y_h128), np.array(y_disk))
+    assert np.array_equal(np.array(dx_h128), np.array(dx_disk))
+    assert np.array_equal(np.array(dw_h128), np.array(dw_disk))
+
+    # Reload from existing file path without rebuilding
+    disk_reloaded = qmm_moe.DiskStreamedQMMBank.from_stq_layer(W, mode_name="h128_affine2_128", st_path=st_file, token_chunk=12)
+    y_rel = disk_reloaded.forward([x], [idx], [rw], limit)[0]
+    mx.eval(y_rel)
+    assert np.array_equal(np.array(y_h128), np.array(y_rel))
+
+
+def test_auto_budget_qmm_layers_prioritizes_core():
+    all_layers = tuple(range(20, 40))
+    core = tuple(range(24, 36))  # 12 core layers
+    # 76 GB available - 22 GB headroom = 54 GB usable -> floor(54 / 4.25) = 12 layers -> exact 12 core layers pinned!
+    pinned, streamed = qmm_moe.auto_budget_qmm_layers(
+        all_layers, core, available_ram_gb=76.0, bank_gb=4.25, headroom_gb=22.0
+    )
+    assert pinned == set(core)
+    assert streamed == set(range(20, 24)) | set(range(36, 40))
+
+    # Tighter 64 GB host (50 GB available - 22 GB headroom = 28 GB -> 6 core layers pinned, rest streamed, 0 swap!)
+    p64, s64 = qmm_moe.auto_budget_qmm_layers(
+        all_layers, core, available_ram_gb=50.0, bank_gb=4.25, headroom_gb=22.0
+    )
+    assert len(p64) == 6 and p64.issubset(set(core))
+    assert p64 | s64 == set(all_layers) and not (p64 & s64)

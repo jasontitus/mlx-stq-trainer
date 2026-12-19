@@ -24,7 +24,7 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
-from . import block, stq
+from . import block, cpu_fastpath, stq
 from .block import Layer, LayerWeights
 from .suffix import head_dense, row_head_tokens
 
@@ -637,7 +637,10 @@ class Model:
         if comp is not None:  # the consumer layers' backward sums d shared_kv here (fp32, one per row)
             state["d_shared_kv"] = [mx.zeros(kv.shape, dtype=mx.float32) for kv in state["shared_kv"]]
         saved, routes = {}, [dict() for _ in rows]
-        for L in self.layers:
+        layer_list = list(self.layers)
+        for idx_l, L in enumerate(layer_list):
+            nxt_l = layer_list[idx_l + 1] if idx_l + 1 < len(layer_list) else None
+            cpu_fastpath.maybe_prefetch_qmm_layer(self.weights, nxt_l)
             layer = Layer(self.weights[L], scale, keep_attn_side=self.keep_attn_side)
             outs, nxt, store = layer.forward(hs, pres, lora[L], state)
             saved[L] = (hs, pres, store, layer)
@@ -656,12 +659,19 @@ class Model:
             infos.append({"logp": -nll, "nll_sum": nll_sum, "cot": cot, "route_idx": routes[i]})
         flips0 = block.STATS["route_flips_recompute"]
         per = [dict() for _ in rows]
-        for L in reversed(self.layers):
-            lh, lp, store, layer = saved[L]
-            d_out, d_pre, rg = layer.backward(lh, lp, lora[L], state, store, d_out, d_pre, per_row=True)
-            for i, g in enumerate(rg):
-                per[i][L] = g
-            del saved[L]
+        rev_layers = list(reversed(layer_list))
+        with cpu_fastpath.cpu_lora_dw_session() as dw_sess:
+            for idx_b, L in enumerate(rev_layers):
+                nxt_b = rev_layers[idx_b + 1] if idx_b + 1 < len(rev_layers) else None
+                cpu_fastpath.maybe_prefetch_qmm_layer(self.weights, nxt_b)
+                lh, lp, store, layer = saved[L]
+                d_out, d_pre, rg = layer.backward(lh, lp, lora[L], state, store, d_out, d_pre, per_row=True)
+                for i, g in enumerate(rg):
+                    per[i][L] = g
+                del saved[L]
+        if dw_sess is not None:
+            dw_sess.join()
+            per = cpu_fastpath.materialize_deferred_tree(per)
         if comp is not None:  # comp_wkv: the compressor tail's VJP given d shared_kv summed over layers 39 .. 21
             t0 = time.perf_counter()
             for i in range(len(rows)):

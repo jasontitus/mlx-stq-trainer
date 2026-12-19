@@ -23,11 +23,12 @@ import os
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 import mlx.core as mx
 import numpy as np
 
-from . import stq
+from . import cpu_fastpath, stq
 from .act_quant import quantize_activation
 from .gate import DeepSeekGate
 from .hc import HyperConnection, hc_post, hc_pre, rms_norm
@@ -154,10 +155,14 @@ class STQ:
         return stq_base(x.astype(mx.float32), self.m, self.suh, self.svh)
 
 
-def lora_apply(base: STQ, x, a, b, scale):
+def lora_apply(base: STQ, x, a, b, scale, *, _tag=None):
     """Every LoRA site of the trainer goes through here (block.site, the grouped wo_a, stqtrain's comp_wkv hook and
     comp_tail). The rounding follows LORA_ROUND (see set_lora_round)."""
-    z = (x.astype(mx.float32) @ a) @ b
+    xf = x.astype(mx.float32)
+    if _tag is not None and cpu_fastpath.current_segment_trace() is not None:
+        z = cpu_fastpath.lora_bilinear_with_cpu_dw(xf, a, b, _tag)
+    else:
+        z = (xf @ a) @ b
     if LORA_ROUND[0] == "sushi":
         return base.f32(x).astype(x.dtype) + (scale * z).astype(x.dtype)
     return (base.f32(x) + scale * z).astype(x.dtype)
@@ -209,7 +214,7 @@ def site(base, x, lora, name, scale):
     """base(x) rounded to x.dtype, or the LoRA site when `name` is adapted."""
     if name in lora:
         a, b = lora[name]
-        return lora_apply(base, x, a, b, scale)
+        return lora_apply(base, x, a, b, scale, _tag=(name, -1))
     return base(x)
 
 
@@ -331,7 +336,10 @@ def A2(W, core_out, h, post, comb, lora, scale, start=0):
         s, c["o_groups"], -1), "fp8")
     if "wo_a" in lora:
         A, B = lora["wo_a"]
-        oa = mx.concatenate([lora_apply(W.wo_a[g], o[:, g], A[g], B[g], scale) for g in range(c["o_groups"])], axis=-1)
+        oa = mx.concatenate(
+            [lora_apply(W.wo_a[g], o[:, g], A[g], B[g], scale, _tag=("wo_a", g)) for g in range(c["o_groups"])],
+            axis=-1,
+        )
     else:
         oa = mx.concatenate([W.wo_a[g](o[:, g]) for g in range(c["o_groups"])], axis=-1)
     return hc_post(site(W.wo_b, oa, lora, "wo_b", scale), h, post, comb)
@@ -356,6 +364,8 @@ def gate_weights(W, xf, idx):
 
 
 def expert_slots(idx_np, n_exp):
+    if cpu_fastpath.is_fast_routing_enabled():
+        return cpu_fastpath.fast_expert_slots(idx_np, n_exp)
     t, j = np.nonzero(idx_np >= 0)
     e = idx_np[t, j]
     order = np.lexsort((t, e))  # ascending expert, then token: the spec's route_plan order
@@ -487,12 +497,17 @@ class Layer:
     def _chunked_vjp(self, fn, prim, cots, param_idx=()):
         s = prim[0].shape[0]
         outs = [[] for _ in prim]
+        trace = cpu_fastpath.current_segment_trace()
         for c0 in range(0, s, self.tc):
             c1 = min(s, c0 + self.tc)
             p_c = [p if i in param_idx else p[c0:c1] for i, p in enumerate(prim)]
             c_c = [c[c0:c1] for c in cots]
             _, g = mx.vjp(lambda *a, c0=c0: fn(c0, *a), p_c, c_c)
-            ev(*g)
+            if trace is not None and trace.pending_records:
+                ev(*g, *trace.pending_eval_tensors())
+                trace.flush_evaluated_chunk_to_sme2()
+            else:
+                ev(*g)
             for i, gi in enumerate(g):
                 outs[i].append(gi)
         return [sum(o[1:], o[0]) if i in param_idx else mx.concatenate(o, axis=0) for i, o in enumerate(outs)]
@@ -541,6 +556,114 @@ class Layer:
         dx_routed, dws, xg = self._moe_backward(store["slots"], [f[2] for f in ffn], store["w"], [p[0] for p in part],
                                                 xlora, idxs=store["idx"])
         t0 = _tick("bwd_moe_routed", t0)
+        outer_dw_sess = cpu_fastpath.current_lora_dw_session()
+        with cpu_fastpath.cpu_lora_dw_session() as dw_sess:
+            if dw_sess is not None:
+                dh_in, dpre_in, rows_g = [], [], []
+                for r in range(n):
+                    attn_pre, h_mid, xf, post2, comb2 = ffn[r]
+                    dmo, dhm_a, dp2, dc2 = part[r]
+                    if p3:
+                        with dw_sess.trace_segment(lora, SH_SITES) as tr3:
+                            (dxs,) = self._chunked_vjp(lambda c0, a: shared_expert(W, a, lora, sc), [xf], [dmo])
+                            dsh_map = tr3.build_site_grads(lora, SH_SITES)
+                    else:
+                        (dxs,) = self._chunked_vjp(lambda c0, a: shared_expert(W, a, lora, sc), [xf], [dmo])
+                        dsh_map = {}
+                    idx = store["idx"][r]
+                    (dxg,) = self._chunked_vjp(
+                        lambda c0, a: gate_weights(W, a, idx[c0:c0 + a.shape[0]]), [xf], [dws[r]]
+                    )
+                    dxf = (dx_routed[r] + dxs.astype(mx.float32) + dxg.astype(mx.float32)).astype(xf.dtype)
+                    dpo = d_pre_out[r] if d_pre_out is not None else mx.zeros(attn_pre.shape, dtype=mx.float32)
+                    dhm_b, dattn_pre = self._chunked_vjp(
+                        lambda c0, hm, ap: F1(W, hm, ap), [h_mid, attn_pre], [dxf, dpo, dp2, dc2]
+                    )
+                    dhm = dhm_a + dhm_b
+                    ev(dhm, dattn_pre)
+                    t0 = _tick("bwd_shared_gate_F1", t0)
+                    if "attn_side" in store:
+                        q, window, post, comb, core_out = store["attn_side"][r]
+                    else:
+                        q, window, _, post, comb, _, _ = A1(W, hs[r], pres[r], lora, sc)
+                        ev(q, window, post, comb)
+                        core_out = self._attention_core(q, window, state, r, sel[r])
+                    if p2:
+                        with dw_sess.trace_segment(lora, A2_SITES) as tr2:
+                            dcore, dh_a, dpost, dcomb = self._chunked_vjp(
+                                lambda c0, oo, hh, pp, cc: A2(W, oo, hh, pp, cc, lora, sc, start=c0),
+                                [core_out, hs[r], post, comb],
+                                [dhm],
+                            )
+                            d2_map = tr2.build_site_grads(lora, A2_SITES)
+                    else:
+                        dcore, dh_a, dpost, dcomb = self._chunked_vjp(
+                            lambda c0, oo, hh, pp, cc: A2(W, oo, hh, pp, cc, lora, sc, start=c0),
+                            [core_out, hs[r], post, comb],
+                            [dhm],
+                        )
+                        d2_map = {}
+                    t0 = _tick("bwd_recompute_attn_A2vjp", t0)
+                    del core_out
+                    res = core_backward(
+                        dcore, q, window, state["shared_kv"][r], sel[r], W.sink, W.config["sliding_window"],
+                        self.qc, deterministic=self.deterministic, need_compressed=dkv is not None,
+                    )
+                    dq, dwin = res[0], res[1]
+                    if dkv is not None:
+                        dkv[r] = dkv[r] + res[2]
+                        ev(dkv[r])
+                    t0 = _tick("bwd_core", t0)
+                    del q, window
+                    if p1:
+                        with dw_sess.trace_segment(lora, A1_SITES) as tr1:
+                            dh_b, dpre_lag = self._chunked_vjp(
+                                lambda c0, hh, pl: A1(W, hh, pl, lora, sc, start=c0)[:5],
+                                [hs[r], pres[r]],
+                                [dq, dwin, dattn_pre, dpost, dcomb],
+                            )
+                            d1_map = tr1.build_site_grads(lora, A1_SITES)
+                    else:
+                        dh_b, dpre_lag = self._chunked_vjp(
+                            lambda c0, hh, pl: A1(W, hh, pl, lora, sc, start=c0)[:5],
+                            [hs[r], pres[r]],
+                            [dq, dwin, dattn_pre, dpost, dcomb],
+                        )
+                        d1_map = {}
+                    dh_in.append(dh_a + dh_b)
+                    dpre_in.append(dpre_lag)
+                    ev(dh_in[-1], dpre_in[-1])
+                    rows_g.append({**d1_map, **d2_map, **dsh_map, **({XEXP: xg[r]} if xlora else {})})
+                    t0 = _tick("bwd_A1vjp", t0)
+
+                if per_row:
+                    if legacy:
+                        raise ValueError("per_row needs a site-dict lora")
+                    if outer_dw_sess is not None:
+                        return dh_in, dpre_in, rows_g
+                    dw_sess.join()
+                    return dh_in, dpre_in, cpu_fastpath.materialize_deferred_tree(rows_g)
+
+                folded: dict[str, Any] = {}
+                for r_g in rows_g:
+                    for sk, sv in r_g.items():
+                        if sk == XEXP:
+                            continue
+                        folded[sk] = sv if sk not in folded else (folded[sk][0] + sv[0], folded[sk][1] + sv[1])
+                if xlora:
+                    folded[XEXP] = {
+                        e: {
+                            p: tuple(sum((xg[r][e][p][i] for r in range(1, n)), xg[0][e][p][i]) for i in (0, 1))
+                            for p in XPROJ
+                        }
+                        for e in xlora
+                    }
+                dw_sess.join()
+                folded = cpu_fastpath.materialize_deferred_tree(folded)
+                if legacy:
+                    return dh_in, dpre_in, [*folded["wq_a"], *folded["wo_b"]]
+                return dh_in, dpre_in, folded
+
         g1 = [mx.zeros(a.shape, dtype=mx.float32) for a in p1]
         g2 = [mx.zeros(a.shape, dtype=mx.float32) for a in p2]
         g3 = [mx.zeros(a.shape, dtype=mx.float32) for a in p3]

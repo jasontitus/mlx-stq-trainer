@@ -13,13 +13,14 @@ from __future__ import annotations
 import json
 import os
 import struct
+import threading
 import time
 from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
 
-from . import stq
+from . import cpu_fastpath, metal_xray_kernels, stq
 from .gate import DeepSeekGate
 from .hc import HyperConnection
 
@@ -28,7 +29,14 @@ QMM_MODES = {
     "affine4": {"group_size": 64, "bits": 4, "mode": "affine"},
     "affine3": {"group_size": 64, "bits": 3, "mode": "affine"},
     "affine2": {"group_size": 64, "bits": 2, "mode": "affine"},
+    "affine2_128": {"group_size": 128, "bits": 2, "mode": "affine"},
+    "h128_affine4": {"group_size": 64, "bits": 4, "mode": "affine"},
+    "h128_affine3": {"group_size": 64, "bits": 3, "mode": "affine"},
+    "h128_affine2": {"group_size": 64, "bits": 2, "mode": "affine"},
+    "h128_affine2_128": {"group_size": 128, "bits": 2, "mode": "affine"},
 }
+
+QMM_HADAMARD_MODES = frozenset({"h128_affine4", "h128_affine3", "h128_affine2", "h128_affine2_128"})
 
 _QMM_BANKS: dict[tuple, "QMMExpertBank"] = {}
 
@@ -263,28 +271,52 @@ class QMMExpertBank:
         *,
         pin_gpu: bool = True,
         token_chunk: int = 1024,
+        had_scales: tuple[tuple[mx.array, mx.array], tuple[mx.array, mx.array], tuple[mx.array, mx.array]] | None = None,
     ):
         if mode_name not in QMM_MODES:
             raise ValueError(f"Unknown QMM mode {mode_name!r}")
         self.mode_name = mode_name
         self.kw = dict(QMM_MODES[mode_name])
+        self.hadamard = mode_name in QMM_HADAMARD_MODES
+        if self.hadamard and had_scales is None:
+            raise ValueError(f"Hadamard QMM mode {mode_name!r} requires per-expert (suh, svh) had_scales")
         self.token_chunk = int(token_chunk)
         self.pin_gpu = bool(pin_gpu)
         self.n_exp = int(w1[0].shape[0])
         if self.pin_gpu:
             self._gpu = (w1, w3, w2)
             self._host = None
-            mx.eval(*[t for tri in self._gpu for t in tri if t is not None])
+            self._had_gpu = had_scales
+            self._had_host = None
+            eval_list = [t for tri in self._gpu for t in tri if t is not None]
+            if self._had_gpu is not None:
+                eval_list.extend(t for pair in self._had_gpu for t in pair)
+            mx.eval(*eval_list)
         else:
-            mx.eval(*[t for tri in (w1, w3, w2) for t in tri if t is not None])
+            eval_list = [t for tri in (w1, w3, w2) for t in tri if t is not None]
+            if had_scales is not None:
+                eval_list.extend(t for pair in had_scales for t in pair)
+            mx.eval(*eval_list)
             self._host = tuple(
                 tuple(None if t is None else np.array(t) for t in tri) for tri in (w1, w3, w2)
             )
             self._gpu = None
+            self._had_gpu = None
+            self._had_host = (
+                None
+                if had_scales is None
+                else tuple((np.array(u), np.array(v)) for u, v in had_scales)
+            )
 
     def nbytes(self) -> int:
         tris = self._gpu if self._gpu is not None else self._host
-        return sum(t.nbytes for tri in tris for t in tri if t is not None)
+        base = sum(t.nbytes for tri in tris for t in tri if t is not None)
+        hads = getattr(self, "_had_gpu", None)
+        if hads is None:
+            hads = getattr(self, "_had_host", None)
+        if hads is not None:
+            base += sum(t.nbytes for pair in hads for t in pair)
+        return base
 
     def _active_tris(self):
         if self._gpu is not None:
@@ -292,6 +324,15 @@ class QMMExpertBank:
         return tuple(
             tuple(None if a is None else mx.array(a) for a in tri) for tri in self._host
         )
+
+    def _active_had_scales(self):
+        if not getattr(self, "hadamard", False):
+            return None
+        if getattr(self, "_had_gpu", None) is not None:
+            return self._had_gpu
+        if getattr(self, "_had_host", None) is not None:
+            return tuple((mx.array(u), mx.array(v)) for u, v in self._had_host)
+        return None
 
     @classmethod
     def from_mxfp4_index(
@@ -343,6 +384,9 @@ class QMMExpertBank:
             obj.n_exp = int(n_exp)
             obj._gpu = None
             obj._host = tuple(tris)
+            obj.hadamard = False
+            obj._had_gpu = None
+            obj._had_host = None
             return obj
         return cls(tris[0], tris[1], tris[2], "mxfp4", pin_gpu=True, token_chunk=token_chunk)
 
@@ -356,21 +400,34 @@ class QMMExpertBank:
         token_chunk: int = 1024,
         batch_experts: int = 16,
     ) -> "QMMExpertBank":
-        """Convert an STQ `LayerWeights` once into a stacked `QMMExpertBank`."""
+        """Convert an STQ `LayerWeights` once into a stacked `QMMExpertBank`.
+
+        When `mode_name` is in `QMM_HADAMARD_MODES` (`h128_*`), quantizes `ms[p].m.T` directly in its native
+        outlier-free Hadamard-128 trellis domain and preserves exact per-expert `fp32` `(suh, svh)` side vectors,
+        eliminating the 5-10x outlier quantization loss of unrotated 2-bit/3-bit affine re-quantization.
+        """
         if mode_name not in QMM_MODES:
             raise ValueError(f"Unknown QMM mode {mode_name!r}")
         kw = QMM_MODES[mode_name]
+        use_had = mode_name in QMM_HADAMARD_MODES
         n_exp = int(W.config["n_routed_experts"])
         projs = ([], [], [])  # w1, w3, w2 -> lists of (wq, s, b) chunks
+        suh_lists = ([], [], []) if use_had else None
+        svh_lists = ([], [], []) if use_had else None
         for e0 in range(0, n_exp, batch_experts):
             e1 = min(n_exp, e0 + batch_experts)
             ws_chunk = ([], [], [])
             for e in range(e0, e1):
                 ms = W.expert(e)
                 for p in range(3):
-                    ws_chunk[p].append(stq_to_dense_t(ms[p]))
+                    if use_had:
+                        ws_chunk[p].append(ms[p].m.astype(mx.float32).T)
+                        suh_lists[p].append(ms[p].suh.astype(mx.float32))
+                        svh_lists[p].append(ms[p].svh.astype(mx.float32))
+                    else:
+                        ws_chunk[p].append(stq_to_dense_t(ms[p]))
             for p in range(3):
-                stack = mx.stack(ws_chunk[p], axis=0)  # [B, out, in] fp16
+                stack = mx.stack(ws_chunk[p], axis=0)  # [B, out, in]
                 q = mx.quantize(stack, **kw)
                 wq, sc = q[0], q[1]
                 bi = q[2] if len(q) > 2 else None
@@ -383,7 +440,17 @@ class QMMExpertBank:
             b_all = None if projs[p][0][2] is None else mx.concatenate([c[2] for c in projs[p]], axis=0)
             mx.eval(*([w_all, s_all] + ([b_all] if b_all is not None else [])))
             tris.append((w_all, s_all, b_all))
-        return cls(tris[0], tris[1], tris[2], mode_name, pin_gpu=pin_gpu, token_chunk=token_chunk)
+        had_scales = None
+        if use_had:
+            had_scales = tuple(
+                (mx.stack(suh_lists[p], axis=0), mx.stack(svh_lists[p], axis=0))
+                for p in range(3)
+            )
+            mx.eval(*[t for pair in had_scales for t in pair])
+        return cls(
+            tris[0], tris[1], tris[2], mode_name,
+            pin_gpu=pin_gpu, token_chunk=token_chunk, had_scales=had_scales,
+        )
 
     def _chunk_fwd(
         self,
@@ -396,13 +463,61 @@ class QMMExpertBank:
         valid_mask: mx.array,
         tris,
         limit: float,
+        had_scales=None,
     ) -> mx.array:
         (w1, s1, b1), (w3, s3, b3), (w2, s2, b2) = tris
         c_len, k_top = int(w_c.shape[0]), int(w_c.shape[1])
         d_in = int(x_c.shape[1])
         kw = self.kw
-        zs = x_c[tok_of][:, None, :]  # [C*K, 1, D]
         ws = mx.where(valid_mask, w_c, 0.0).reshape(-1)[order][:, None]  # [C*K, 1]
+        if had_scales is not None:
+            (suh1, svh1), (suh3, svh3), (suh2, svh2) = had_scales
+            if metal_xray_kernels.can_use_qmm_had_kernels(x_c, had_scales, c_len, k_top, sorted_e):
+                xh1, xh3 = metal_xray_kernels.qmm_tok_had_dual_in(
+                    x_c, tok_of, inv_order, sorted_e, suh1, suh3, k_top
+                )
+                yh1 = mx.gather_qmm(
+                    xh1[:, None, :], w1, s1, b1,
+                    rhs_indices=sorted_e, transpose=True, sorted_indices=True, **kw,
+                ).squeeze(1)
+                gate = metal_xray_kernels.qmm_had_single_out(yh1, svh1, sorted_e)
+                yh3 = mx.gather_qmm(
+                    xh3[:, None, :], w3, s3, b3,
+                    rhs_indices=sorted_e, transpose=True, sorted_indices=True, **kw,
+                ).squeeze(1)
+                up = metal_xray_kernels.qmm_had_single_out(yh3, svh3, sorted_e)
+                if limit > 0:
+                    gate = mx.where(gate < limit, gate, limit)
+                    up = mx.clip(up, -limit, limit)
+                hid_dt = ((gate * mx.sigmoid(gate)) * up * ws).astype(x_c.dtype)
+                xh2 = metal_xray_kernels.qmm_had_single_in(hid_dt, suh2, sorted_e, out_dtype=x_c.dtype)
+                yh2 = mx.gather_qmm(
+                    xh2[:, None, :], w2, s2, b2,
+                    rhs_indices=sorted_e, transpose=True, sorted_indices=True, **kw,
+                ).squeeze(1)
+                y = metal_xray_kernels.qmm_had_single_out(yh2, svh2, sorted_e)
+                return y[inv_order].reshape(c_len, k_top, d_in).sum(axis=1)
+
+            z_raw = x_c[tok_of].astype(mx.float32)
+
+            def _had_qmm(inp_f32, wq, sc, bi, suh_e, svh_e):
+                xh = stq.hadamard128(inp_f32 * suh_e[sorted_e]).astype(x_c.dtype)
+                yh = mx.gather_qmm(
+                    xh[:, None, :], wq, sc, bi,
+                    rhs_indices=sorted_e, transpose=True, sorted_indices=True, **kw,
+                ).squeeze(1).astype(mx.float32)
+                return stq.hadamard128(yh) * svh_e[sorted_e]
+
+            gate = _had_qmm(z_raw, w1, s1, b1, suh1, svh1)
+            up = _had_qmm(z_raw, w3, s3, b3, suh3, svh3)
+            if limit > 0:
+                gate = mx.where(gate < limit, gate, limit)
+                up = mx.clip(up, -limit, limit)
+            hid = ((gate * mx.sigmoid(gate)) * up * ws).astype(x_c.dtype).astype(mx.float32)
+            y = _had_qmm(hid, w2, s2, b2, suh2, svh2)
+            return y[inv_order].reshape(c_len, k_top, d_in).sum(axis=1)
+
+        zs = x_c[tok_of][:, None, :]  # [C*K, 1, D]
         gate = mx.gather_qmm(
             zs, w1, s1, b1, rhs_indices=sorted_e, transpose=True, sorted_indices=True, **kw
         ).squeeze(1).astype(mx.float32)
@@ -419,9 +534,13 @@ class QMMExpertBank:
         return y[inv_order].reshape(c_len, k_top, d_in).sum(axis=1)
 
     @staticmethod
-    def _prep_indices(idx_c: mx.array):
+    def _prep_indices(idx_c: mx.array | np.ndarray, n_exp: int = 0):
+        if n_exp > 0 and (isinstance(idx_c, np.ndarray) or cpu_fastpath.is_fast_routing_enabled()):
+            return cpu_fastpath.fast_qmm_prep_indices(idx_c, n_exp)
         k_top = int(idx_c.shape[1])
-        valid = idx_c >= 0
+        if k_top <= 0:
+            raise ValueError(f"k_top must be positive, got {k_top}")
+        valid = (idx_c >= 0) & (idx_c < n_exp) if n_exp > 0 else (idx_c >= 0)
         eidx = mx.where(valid, idx_c, 0).astype(mx.uint32)
         flat_e = eidx.reshape(-1)
         order = mx.argsort(flat_e)
@@ -432,15 +551,24 @@ class QMMExpertBank:
 
     def forward(self, xs: list[mx.array], idxs: list[mx.array], ws: list[mx.array], limit: float) -> list[mx.array]:
         tris = self._active_tris()
+        had_scales = self._active_had_scales()
         tc = self.token_chunk
+        fast_rt = cpu_fastpath.is_fast_routing_enabled()
         outs = []
         for x, idx, w in zip(xs, idxs, ws):
             s_len = int(x.shape[0])
+            if s_len == 0:
+                outs.append(mx.zeros((0, int(x.shape[1])), dtype=mx.float32))
+                continue
+            idx_src = np.asarray(idx) if fast_rt else idx
             parts = []
             for c0 in range(0, s_len, tc):
                 c1 = min(s_len, c0 + tc)
-                sorted_e, tok_of, order, inv_order, valid = self._prep_indices(idx[c0:c1])
-                y_c = self._chunk_fwd(x[c0:c1], w[c0:c1], sorted_e, tok_of, order, inv_order, valid, tris, limit)
+                sorted_e, tok_of, order, inv_order, valid = self._prep_indices(idx_src[c0:c1], self.n_exp)
+                y_c = self._chunk_fwd(
+                    x[c0:c1], w[c0:c1], sorted_e, tok_of, order, inv_order, valid,
+                    tris, limit, had_scales=had_scales,
+                )
                 mx.eval(y_c)
                 parts.append(y_c)
             outs.append(parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=0))
@@ -455,16 +583,26 @@ class QMMExpertBank:
         limit: float,
     ) -> tuple[list[mx.array], list[mx.array]]:
         tris = self._active_tris()
+        had_scales = self._active_had_scales()
         tc = self.token_chunk
+        fast_rt = cpu_fastpath.is_fast_routing_enabled()
         dxs, dws = [], []
         for x, idx, w, cot in zip(xs, idxs, ws, cots):
             s_len = int(x.shape[0])
+            if s_len == 0:
+                dxs.append(mx.zeros((0, int(x.shape[1])), dtype=mx.float32))
+                dws.append(mx.zeros((0, int(w.shape[1])), dtype=mx.float32))
+                continue
+            idx_src = np.asarray(idx) if fast_rt else idx
             dx_parts, dw_parts = [], []
             for c0 in range(0, s_len, tc):
                 c1 = min(s_len, c0 + tc)
-                sorted_e, tok_of, order, inv_order, valid = self._prep_indices(idx[c0:c1])
+                sorted_e, tok_of, order, inv_order, valid = self._prep_indices(idx_src[c0:c1], self.n_exp)
                 _, (dx_c, dw_c) = mx.vjp(
-                    lambda z, ww: self._chunk_fwd(z, ww, sorted_e, tok_of, order, inv_order, valid, tris, limit),
+                    lambda z, ww: self._chunk_fwd(
+                        z, ww, sorted_e, tok_of, order, inv_order, valid,
+                        tris, limit, had_scales=had_scales,
+                    ),
                     [x[c0:c1], w[c0:c1]],
                     [cot[c0:c1].astype(mx.float32)],
                 )
@@ -476,6 +614,249 @@ class QMMExpertBank:
             dxs.append(dx_parts[0] if len(dx_parts) == 1 else mx.concatenate(dx_parts, axis=0))
             dws.append(dw_parts[0] if len(dw_parts) == 1 else mx.concatenate(dw_parts, axis=0))
         return dxs, dws
+
+
+class DiskStreamedQMMBank(QMMExpertBank):
+    """File-backed `.safetensors` QMMExpertBank that keeps `0 GB` wired in VRAM when idle.
+
+    Non-core MoE banks (`L20..23, L36..39`) are serialized once to NVMe (with `.metadata_never_index`
+    Spotlight protection) and demand-loaded via `mx.load` (`mmap`-backed) only during that layer's
+    forward/backward call, immediately releasing MLX allocator cache afterward so unified-memory
+    hosts never enter macOS VM compressor / swap thrash.
+    """
+
+    def __init__(
+        self,
+        st_path: str | Path,
+        mode_name: str,
+        *,
+        n_exp: int,
+        nbytes_total: int,
+        token_chunk: int = 1024,
+        has_bias: bool = True,
+        hadamard: bool | None = None,
+    ):
+        self.st_path = Path(st_path)
+        self.mode_name = mode_name
+        self.kw = dict(QMM_MODES[mode_name])
+        self.hadamard = (mode_name in QMM_HADAMARD_MODES) if hadamard is None else bool(hadamard)
+        self.token_chunk = int(token_chunk)
+        self.pin_gpu = False
+        self.n_exp = int(n_exp)
+        self._nbytes_total = int(nbytes_total)
+        self._has_bias = bool(has_bias)
+        self._gpu = None
+        self._host = None
+        self._had_gpu = None
+        self._had_host = None
+
+    def nbytes(self) -> int:
+        return self._nbytes_total
+
+    @classmethod
+    def from_bank(cls, bank: QMMExpertBank, st_path: str | Path) -> "DiskStreamedQMMBank":
+        p = Path(st_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        (p.parent / ".metadata_never_index").touch()
+        tris = bank._active_tris()
+        had = bank._active_had_scales()
+        tensors: dict[str, mx.array] = {}
+        has_bias = False
+        for proj_tag, (wq, sc, bi) in zip(("1", "3", "2"), tris):
+            tensors[f"w{proj_tag}"] = wq
+            tensors[f"s{proj_tag}"] = sc
+            if bi is not None:
+                tensors[f"b{proj_tag}"] = bi
+                has_bias = True
+        if had is not None:
+            for proj_tag, (suh, svh) in zip(("1", "3", "2"), had):
+                tensors[f"suh{proj_tag}"] = suh
+                tensors[f"svh{proj_tag}"] = svh
+        tmp_p = p.with_name(f".{p.stem}.{os.getpid()}.{threading.get_ident()}.tmp.safetensors")
+        try:
+            mx.save_safetensors(str(tmp_p), tensors)
+            tmp_p.replace(p)
+        finally:
+            tmp_p.unlink(missing_ok=True)
+        nb = bank.nbytes()
+        n_exp = bank.n_exp
+        mode_name = bank.mode_name
+        tc = bank.token_chunk
+        is_had = bank.hadamard
+        del tensors, tris, had
+        mx.clear_cache()
+        return cls(
+            p, mode_name, n_exp=n_exp, nbytes_total=nb,
+            token_chunk=tc, has_bias=has_bias, hadamard=is_had,
+        )
+
+    @classmethod
+    def from_stq_layer(
+        cls,
+        W,
+        mode_name: str = "h128_affine2_128",
+        *,
+        st_path: str | Path | None = None,
+        token_chunk: int = 1024,
+        batch_experts: int = 16,
+    ) -> "DiskStreamedQMMBank":
+        if st_path is None:
+            cache_root = Path(os.environ.get("EXL3_QMM_DISK_CACHE_DIR", "/tmp/exl3_qmm_cache"))
+            layer_id = getattr(W, "layer", 0)
+            st_path = cache_root / f"layer_{layer_id:02d}_{mode_name}.safetensors"
+        p = Path(st_path)
+        if p.is_file():
+            loaded = mx.load(str(p))
+            nb = int(sum(v.nbytes for v in loaded.values()))
+            n_exp = int(loaded["w1"].shape[0])
+            has_bias = "b1" in loaded
+            expected_had = mode_name in QMM_HADAMARD_MODES
+            had_keys = ("suh1", "svh1", "suh3", "svh3", "suh2", "svh2")
+            has_any_had = any(k in loaded for k in had_keys)
+            has_all_had = all(k in loaded for k in had_keys)
+            if expected_had != has_all_had or (has_any_had and not has_all_had):
+                raise ValueError(
+                    f"Corrupt or mismatched QMM disk cache {p} for mode={mode_name!r} "
+                    f"(expected_had={expected_had}, present={[k for k in had_keys if k in loaded]})"
+                )
+            is_had = expected_had
+            del loaded
+            mx.clear_cache()
+            return cls(
+                p, mode_name, n_exp=n_exp, nbytes_total=nb,
+                token_chunk=token_chunk, has_bias=has_bias, hadamard=is_had,
+            )
+        ram_bank = QMMExpertBank.from_stq_layer(
+            W, mode_name=mode_name, pin_gpu=True, token_chunk=token_chunk, batch_experts=batch_experts,
+        )
+        out = cls.from_bank(ram_bank, p)
+        del ram_bank
+        mx.clear_cache()
+        return out
+
+    def _load_active(self):
+        d = mx.load(str(self.st_path))
+        tris = (
+            (d["w1"], d["s1"], d.get("b1")),
+            (d["w3"], d["s3"], d.get("b3")),
+            (d["w2"], d["s2"], d.get("b2")),
+        )
+        had = None
+        had_keys = ("suh1", "svh1", "suh3", "svh3", "suh2", "svh2")
+        if self.hadamard:
+            missing = [k for k in had_keys if k not in d]
+            if missing:
+                raise ValueError(f"DiskStreamedQMMBank {self.st_path} missing Hadamard scale keys: {missing}")
+            had = (
+                (d["suh1"], d["svh1"]),
+                (d["suh3"], d["svh3"]),
+                (d["suh2"], d["svh2"]),
+            )
+        elif any(k in d for k in had_keys):
+            raise ValueError(f"DiskStreamedQMMBank {self.st_path} has Hadamard keys when hadamard=False")
+        return tris, had
+
+    def forward(self, xs: list[mx.array], idxs: list[mx.array], ws: list[mx.array], limit: float) -> list[mx.array]:
+        tris, had_scales = self._load_active()
+        tc = self.token_chunk
+        fast_rt = cpu_fastpath.is_fast_routing_enabled()
+        outs = []
+        try:
+            for x, idx, w in zip(xs, idxs, ws):
+                s_len = int(x.shape[0])
+                if s_len == 0:
+                    outs.append(mx.zeros((0, int(x.shape[1])), dtype=mx.float32))
+                    continue
+                idx_src = np.asarray(idx) if fast_rt else idx
+                parts = []
+                for c0 in range(0, s_len, tc):
+                    c1 = min(s_len, c0 + tc)
+                    sorted_e, tok_of, order, inv_order, valid = self._prep_indices(idx_src[c0:c1], self.n_exp)
+                    y_c = self._chunk_fwd(
+                        x[c0:c1], w[c0:c1], sorted_e, tok_of, order, inv_order, valid,
+                        tris, limit, had_scales=had_scales,
+                    )
+                    mx.eval(y_c)
+                    parts.append(y_c)
+                y_all = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=0)
+                mx.eval(y_all)
+                outs.append(y_all)
+        finally:
+            del tris, had_scales
+            mx.clear_cache()
+        return outs
+
+    def backward(
+        self,
+        xs: list[mx.array],
+        idxs: list[mx.array],
+        ws: list[mx.array],
+        cots: list[mx.array],
+        limit: float,
+    ) -> tuple[list[mx.array], list[mx.array]]:
+        tris, had_scales = self._load_active()
+        tc = self.token_chunk
+        fast_rt = cpu_fastpath.is_fast_routing_enabled()
+        dxs, dws = [], []
+        try:
+            for x, idx, w, cot in zip(xs, idxs, ws, cots):
+                s_len = int(x.shape[0])
+                if s_len == 0:
+                    dxs.append(mx.zeros((0, int(x.shape[1])), dtype=mx.float32))
+                    dws.append(mx.zeros((0, int(w.shape[1])), dtype=mx.float32))
+                    continue
+                idx_src = np.asarray(idx) if fast_rt else idx
+                dx_parts, dw_parts = [], []
+                for c0 in range(0, s_len, tc):
+                    c1 = min(s_len, c0 + tc)
+                    sorted_e, tok_of, order, inv_order, valid = self._prep_indices(idx_src[c0:c1], self.n_exp)
+                    _, (dx_c, dw_c) = mx.vjp(
+                        lambda z, ww, _t=tris, _h=had_scales: self._chunk_fwd(
+                            z, ww, sorted_e, tok_of, order, inv_order, valid,
+                            _t, limit, had_scales=_h,
+                        ),
+                        [x[c0:c1], w[c0:c1]],
+                        [cot[c0:c1].astype(mx.float32)],
+                    )
+                    dx_f = dx_c.astype(mx.float32)
+                    dw_f = dw_c.astype(mx.float32)
+                    mx.eval(dx_f, dw_f)
+                    dx_parts.append(dx_f)
+                    dw_parts.append(dw_f)
+                dx_all = dx_parts[0] if len(dx_parts) == 1 else mx.concatenate(dx_parts, axis=0)
+                dw_all = dw_parts[0] if len(dw_parts) == 1 else mx.concatenate(dw_parts, axis=0)
+                mx.eval(dx_all, dw_all)
+                dxs.append(dx_all)
+                dws.append(dw_all)
+        finally:
+            del tris, had_scales
+            mx.clear_cache()
+        return dxs, dws
+
+
+def auto_budget_qmm_layers(
+    layers: tuple[int, ...] | list[int],
+    core_layers: tuple[int, ...] | list[int] | set[int],
+    *,
+    available_ram_gb: float,
+    bank_gb: float,
+    headroom_gb: float = 22.0,
+) -> tuple[set[int], set[int]]:
+    """Partition `layers` into `(vram_pin_layers, disk_stream_layers)` under `available_ram_gb`.
+
+    Prioritizes trainable `core_layers` first for VRAM pinning, then fills any remaining physical-RAM
+    budget above `headroom_gb` (trunks + activations + OS safety buffer) with non-core layers, routing
+    overflow layers to `DiskStreamedQMMBank` so unified memory never swap-thrashes.
+    """
+    if bank_gb <= 0:
+        raise ValueError(f"bank_gb must be positive, got {bank_gb}")
+    usable_gb = max(0.0, float(available_ram_gb) - float(headroom_gb))
+    max_pinned = int(usable_gb // float(bank_gb))
+    core_set = set(core_layers)
+    ordered = sorted(layers, key=lambda lid: (0 if lid in core_set else 1, lid))
+    pinned = set(ordered[:max_pinned])
+    streamed = set(layers) - pinned
+    return pinned, streamed
 
 
 def get_or_build_stq_qmm_bank(W) -> QMMExpertBank | None:
@@ -496,14 +877,21 @@ def get_or_build_stq_qmm_bank(W) -> QMMExpertBank | None:
     if not is_core and not all_gpu and not offload_noncore:
         return None
     pin_gpu = is_core or all_gpu
-    key = (getattr(W, "banks_path", None) or id(W), mode, pin_gpu)
+    disk_cache_dir = (os.environ.get("EXL3_QMM_DISK_CACHE_DIR", "") or "").strip()
+    use_disk_stream = (not pin_gpu) and bool(disk_cache_dir)
+    key = (getattr(W, "banks_path", None) or id(W), mode, pin_gpu, disk_cache_dir if use_disk_stream else "")
     bank = _QMM_BANKS.get(key)
     if bank is None:
         t0 = time.perf_counter()
         tc = int(os.environ.get("EXL3_QMM_TOKEN_CHUNK", "1024"))
-        bank = QMMExpertBank.from_stq_layer(W, mode_name=mode, pin_gpu=pin_gpu, token_chunk=tc)
+        if use_disk_stream:
+            st_p = Path(disk_cache_dir) / f"layer_{layer_id:02d}_{mode}.safetensors"
+            bank = DiskStreamedQMMBank.from_stq_layer(W, mode_name=mode, st_path=st_p, token_chunk=tc)
+            loc = f"mmap:{st_p}"
+        else:
+            bank = QMMExpertBank.from_stq_layer(W, mode_name=mode, pin_gpu=pin_gpu, token_chunk=tc)
+            loc = "VRAM" if pin_gpu else "hostRAM"
         _QMM_BANKS[key] = bank
-        loc = "VRAM" if pin_gpu else "hostRAM"
         print(
             f"[qmm_moe] built layer {layer_id} {mode} bank ({bank.nbytes() / 1e9:.2f} GB in {loc}) "
             f"in {time.perf_counter() - t0:.1f}s",
