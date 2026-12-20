@@ -31,11 +31,11 @@ with back-propagation through passes: d s_{p-1} comes from Entry_p's VJP, d anch
 """
 from __future__ import annotations
 
-from collections import OrderedDict
 import json
 import math
 import os
 import warnings
+from collections import OrderedDict
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -46,6 +46,22 @@ from . import block, cpu_fastpath
 from . import stqtrain as T
 from .block import Layer
 from .hc import final_collapse
+from .router_telemetry import (
+    _set_jaccard_rows as _set_jaccard_rows,
+)
+from .router_telemetry import (
+    _sorted_route_i16,
+    router_pass_stats,
+)
+from .router_telemetry import (
+    pool_router_traces as pool_router_traces,
+)
+from .router_telemetry import (
+    router_drift_warnings as router_drift_warnings,
+)
+from .router_telemetry import (
+    supervised_router_mask_from_objective as supervised_router_mask_from_objective,
+)
 from .suffix import row_head_tokens
 
 ENTRY_EPS = 1e-6
@@ -897,18 +913,26 @@ class StemHostCache:
         self._evict(protect=key)
         return True
 
-    def attach_s0(self, key, s0_h, s0_pre, sel_p0) -> bool:
+    def attach_s0(self, key, s0_h, s0_pre, sel_p0, p0_routes: dict | None = None) -> bool:
         rec = self._od.get(key)
         if rec is None:
             return False
-        add = _host_nbytes(s0_h) + _host_nbytes(s0_pre) + _host_nbytes(sel_p0)
+        extra_new = {f"p0_route_{int(L)}": (mx.int16, np.asarray(arr, dtype=np.int16))
+                     for L, arr in (p0_routes or {}).items()}
+        add = (_host_nbytes(s0_h) + _host_nbytes(s0_pre) + _host_nbytes(sel_p0)
+               + sum(_host_nbytes(v) for v in extra_new.values()))
         cur = _stem_rec_bytes(rec)
-        old_add = _host_nbytes(rec.get("s0_h")) + _host_nbytes(rec.get("s0_pre")) + _host_nbytes(rec.get("sel_p0"))
+        old_route_keys = [rk for rk in rec if rk.startswith("p0_route_")]
+        old_add = (_host_nbytes(rec.get("s0_h")) + _host_nbytes(rec.get("s0_pre")) + _host_nbytes(rec.get("sel_p0"))
+                   + sum(_host_nbytes(rec.get(rk)) for rk in old_route_keys))
         if cur - old_add + add > self.budget_bytes:
             return False
+        for rk in old_route_keys:
+            rec.pop(rk, None)
         rec["s0_h"] = s0_h
         rec["s0_pre"] = s0_pre
         rec["sel_p0"] = sel_p0
+        rec.update(extra_new)
         self._bytes += add - old_add
         self._od.move_to_end(key)
         self._evict(protect=key)
@@ -1044,20 +1068,25 @@ class LoopModel(T.Model):
             raise ValueError("passes > 1 needs set_loop(params)")
 
     # ---- stem host-RAM cache resolution
-    def _run_frozen_stack(self, layers, hs, pres, state, scale):
+    def _run_frozen_stack(self, layers, hs, pres, state, scale, *, capture_routes: dict | None = None):
         layer_list = list(layers)
         for idx_l, L in enumerate(layer_list):
             nxt_l = layer_list[idx_l + 1] if idx_l + 1 < len(layer_list) else None
             cpu_fastpath.maybe_prefetch_qmm_layer(self.weights, nxt_l)
             layer = Layer(self.weights[L], scale, keep_ffn_side=False, keep_attn_side=False)
-            hs, pres, _ = layer.forward(hs, pres, {}, state)
+            hs, pres, store = layer.forward(hs, pres, {}, state)
+            if capture_routes is not None:
+                capture_routes[int(L)] = [
+                    _sorted_route_i16(store["idx"][r], store["w"][r]) for r in range(len(hs))
+                ]
         return hs, pres
 
-    def _resolve_stem_batch(self, rows, scale, *, need_teacher=False, need_s0=True):
+    def _resolve_stem_batch(self, rows, scale, *, need_teacher=False, need_s0=True, include_p0_routes=False):
         """Resolve invariant stem-mode frozen prefix (state, anchor, sel0, optional s0/sel_p0, optional teacher)
         for `rows` using self._stem_cache. Handles full hits, partial hit/miss batches, duplicate rows,
         control-mode anchor-only caching (skipping L21..23 with 0.0 bit error), lazy s0/teacher upgrades,
-        and rows exceeding the cache budget."""
+        and rows exceeding the cache budget. When `include_p0_routes=True`, appends per-layer pass-0 core
+        routes (`{L: [np.int16[S_r, K] ...]}` or None if legacy disk cache lacked them) as the 7th element."""
         cache = self._stem_cache
         keys = [_stem_row_key(r) for r in rows]
         resolved = {}
@@ -1081,6 +1110,11 @@ class LoopModel(T.Model):
             else:
                 cache.hits += 1
                 if k not in resolved:
+                    p0_r = {}
+                    for L in self.core:
+                        rk = f"p0_route_{int(L)}"
+                        if rec.get(rk) is not None:
+                            p0_r[int(L)] = np.asarray(rec[rk][1], dtype=np.int16)
                     resolved[k] = {
                         "shared_kv": _host_to_mx(rec["shared_kv"]),
                         "index_keys": _host_to_mx(rec["index_keys"]),
@@ -1091,6 +1125,7 @@ class LoopModel(T.Model):
                         "s0_h": _host_to_mx(rec["s0_h"]) if rec.get("s0_h") is not None else None,
                         "s0_pre": _host_to_mx(rec["s0_pre"]) if rec.get("s0_pre") is not None else None,
                         "sel_p0": _host_to_mx(rec["sel_p0"]) if rec.get("sel_p0") is not None else None,
+                        "p0_routes": p0_r if (p0_r and len(p0_r) == len(self.core)) else None,
                         "teacher_h": _host_to_mx(rec["teacher_h"]) if rec.get("teacher_h") is not None else None,
                         "teacher_pre": _host_to_mx(rec["teacher_pre"]) if rec.get("teacher_pre") is not None else None,
                     }
@@ -1110,9 +1145,10 @@ class LoopModel(T.Model):
             hs, pres, st = self._load_rows(stem_miss_rows, None)
             hs, pres = self._run_frozen_stack(self.prelude, hs, pres, st, scale)
             anc_h, anc_p, sel0 = hs, pres, list(st["selected"])
+            p0_cap = {} if want_s0 else None
             if want_s0:
                 st["selected"] = list(sel0)
-                s0_h, s0_p = self._run_frozen_stack(self.core, anc_h, anc_p, st, scale)
+                s0_h, s0_p = self._run_frozen_stack(self.core, anc_h, anc_p, st, scale, capture_routes=p0_cap)
                 sel_p0 = list(st["selected"])
             else:
                 s0_h = s0_p = sel_p0 = None
@@ -1130,6 +1166,7 @@ class LoopModel(T.Model):
                 mx.eval(*st["shared_kv"], *st["index_keys"], *st["candidates"],
                         *anc_h, *anc_p, *sel0)
             for j, k in enumerate(stem_miss_keys):
+                p0_row = {int(L): p0_cap[int(L)][j] for L in self.core} if p0_cap is not None else None
                 live = {
                     "shared_kv": st["shared_kv"][j],
                     "index_keys": st["index_keys"][j],
@@ -1140,6 +1177,7 @@ class LoopModel(T.Model):
                     "s0_h": s0_h[j] if s0_h is not None else None,
                     "s0_pre": s0_p[j] if s0_p is not None else None,
                     "sel_p0": sel_p0[j] if sel_p0 is not None else None,
+                    "p0_routes": p0_row,
                     "teacher_h": th[j] if th is not None else None,
                     "teacher_pre": tp[j] if tp is not None else None,
                 }
@@ -1157,6 +1195,9 @@ class LoopModel(T.Model):
                     "teacher_h": _mx_to_host(live["teacher_h"]) if live["teacher_h"] is not None else None,
                     "teacher_pre": _mx_to_host(live["teacher_pre"]) if live["teacher_pre"] is not None else None,
                 }
+                if p0_row is not None:
+                    for L, arr in p0_row.items():
+                        rec[f"p0_route_{int(L)}"] = (mx.int16, np.array(arr, dtype=np.int16, copy=True))
                 cache.put(k, rec)
 
         if s0_miss_keys:
@@ -1166,20 +1207,30 @@ class LoopModel(T.Model):
                 "candidates": [resolved[k]["candidates"] for k in s0_miss_keys],
                 "selected": [resolved[k]["sel0"] for k in s0_miss_keys],
             }
+            p0_lazy_cap = {}
             s0_h, s0_p = self._run_frozen_stack(
                 self.core,
                 [resolved[k]["anchor_h"] for k in s0_miss_keys],
                 [resolved[k]["anchor_pre"] for k in s0_miss_keys],
                 st_s0,
                 scale,
+                capture_routes=p0_lazy_cap,
             )
             sel_p0_lazy = list(st_s0["selected"])
             mx.eval(*s0_h, *s0_p, *sel_p0_lazy)
             for j, k in enumerate(s0_miss_keys):
+                p0_row = {int(L): p0_lazy_cap[int(L)][j] for L in self.core}
                 resolved[k]["s0_h"] = s0_h[j]
                 resolved[k]["s0_pre"] = s0_p[j]
                 resolved[k]["sel_p0"] = sel_p0_lazy[j]
-                cache.attach_s0(k, _mx_to_host(s0_h[j]), _mx_to_host(s0_p[j]), _mx_to_host(sel_p0_lazy[j]))
+                resolved[k]["p0_routes"] = p0_row
+                cache.attach_s0(
+                    k,
+                    _mx_to_host(s0_h[j]),
+                    _mx_to_host(s0_p[j]),
+                    _mx_to_host(sel_p0_lazy[j]),
+                    p0_routes=p0_row,
+                )
 
         if teacher_miss_keys:
             st_t = {
@@ -1220,16 +1271,25 @@ class LoopModel(T.Model):
             if need_teacher
             else None
         )
-        return state, anchor, sel0_out, s0, sel_p0_out, teacher
+        if not include_p0_routes:
+            return state, anchor, sel0_out, s0, sel_p0_out, teacher
+        p0_routes_out = None
+        if want_s0 and all(resolved[k].get("p0_routes") is not None for k in keys):
+            p0_routes_out = {int(L): [resolved[k]["p0_routes"][int(L)] for k in keys] for L in self.core}
+        return state, anchor, sel0_out, s0, sel_p0_out, teacher, p0_routes_out
 
     # ---- chain
     def _forward_rows(self, hs, pres, state, lora, scale, keep, *, force_carry=False,
-                      carry_masks=None, elide_masks=None, stem_precomputed=None, anchor_precomputed=None):
+                      carry_masks=None, elide_masks=None, stem_precomputed=None, anchor_precomputed=None,
+                      p0_routes_precomputed=None):
         """Layer-major looped chain over a sub-batch. Returns (h_last, pre_last, ctx); ctx holds the stores of the
-        trainable visits (keep=True), the anchor, every pass's input s_{p-1}, and s_0 with its selection state (the T = 1
-        teacher's start)."""
+        trainable visits (keep=True), the anchor, every pass's input s_{p-1}, s_0 with its selection state (the T = 1
+        teacher's start), and CPU pass-0 / per-pass core MoE router snapshots for router-drift telemetry."""
         self._need_loop()
         visits, m_prev = [], {}
+        p0_routes = dict(p0_routes_precomputed) if p0_routes_precomputed else {}
+        pass_routes, pass_weights = {}, {}
+        track_routes = bool(keep and not self.control and self.passes >= 2)
         fc = bool(force_carry and keep and not self.control)
         cms = carry_masks if (keep and not self.control) else None
         ems = elide_masks if (keep and not self.control) else None
@@ -1240,6 +1300,16 @@ class LoopModel(T.Model):
             layer = Layer(self.weights[L], scale, keep_ffn_side=self.keep_ffn_side if train else False,
                           keep_attn_side=train and getattr(self, "keep_attn_side", False))
             outs, nxt, store = layer.forward(hs, pres, self._role_lora(lora, L, p, role), state)
+            if track_routes and role == "core":
+                if p == 0:
+                    p0_routes[int(L)] = [_sorted_route_i16(store["idx"][r], store["w"][r]) for r in range(len(hs))]
+                else:
+                    pass_routes.setdefault(int(p), {})[int(L)] = [
+                        np.asarray(store["idx"][r], dtype=np.int16) for r in range(len(hs))
+                    ]
+                    pass_weights.setdefault(int(p), {})[int(L)] = [
+                        np.asarray(store["w"][r], dtype=np.float32) for r in range(len(hs))
+                    ]
             if train:
                 visits.append((L, p, role, hs, pres, store, layer))
             return outs, nxt
@@ -1304,7 +1374,8 @@ class LoopModel(T.Model):
             hs, pres = run(L, 0, "coda", hs, pres)
         return hs, pres, {"visits": visits, "anchor": anchor, "m_prev": m_prev, "s0": s0, "sel_p0": sel_p0,
                           "s_prev": s_prev, "sel_prev": sel_prev, "sel0": sel0, "passes": self.passes,
-                          "force_carry": fc, "carry_masks": cms, "elide_masks": ems}
+                          "force_carry": fc, "carry_masks": cms, "elide_masks": ems,
+                          "p0_routes": p0_routes, "pass_routes": pass_routes, "pass_weights": pass_weights}
 
     def teacher_states(self, ctx, lora, scale, state):
         """(h, pre) per row of the ONE-pass chain continued from s_0 through the coda: in stem mode the coda carries no
@@ -1480,11 +1551,14 @@ class LoopModel(T.Model):
             out.append(-nll)
         return out
 
-    def final_states_multi(self, rows, lora, scale, depths, *, include_control_t1=False, include_anchor_t2=False):
+    def final_states_multi(self, rows, lora, scale, depths, *, include_control_t1=False, include_anchor_t2=False,
+                           router_capture: dict | None = None):
         """Bit-exact shared-chain multi-depth forward in stem mode (keep=False, loop_cd_omega=0):
         runs _load_rows, prelude, and core pass 0..max(depths)-1 ONCE, branching through the coda at each requested
         depth and reusing (anchor, s_0) directly for T=1 control and T=2 anchor-only ablations (~2x fewer layer ops).
-        Returns {key: (hs, pres)} where keys are ints in `depths`, plus optional 'control_t1' and 'anchor_t2'."""
+        Returns {key: (hs, pres)} where keys are ints in `depths`, plus optional 'control_t1' and 'anchor_t2'.
+        When `router_capture` (a dict) is provided and max(depths) >= 2, populates `p0_routes`, `pass_routes`, and
+        `pass_weights` for core layers across passes 1..max(depths)-1."""
         depths = sorted({int(d) for d in depths})
         if any(d < 1 for d in depths):
             raise ValueError(f"depths must be >= 1, got {depths}")
@@ -1497,15 +1571,26 @@ class LoopModel(T.Model):
             raise ValueError("depths > 1 / ablations need set_loop(params)")
         drm = bool(self.spec.delta_rms_match)
         comp = self._comp_for(lora, scale)
+        max_d = max(depths) if depths else 0
+        want_rcap = router_capture is not None and max_d >= 2
 
-        def run_stack(layers, hs_in, pres_in, lora_map):
+        def run_stack(layers, hs_in, pres_in, lora_map, *, route_dst=None, weight_dst=None, sort_by_w=False):
             h_cur, p_cur = hs_in, pres_in
             layer_list = list(layers)
             for idx_l, L in enumerate(layer_list):
                 nxt_l = layer_list[idx_l + 1] if idx_l + 1 < len(layer_list) else None
                 cpu_fastpath.maybe_prefetch_qmm_layer(self.weights, nxt_l)
                 layer = Layer(self.weights[L], scale, keep_ffn_side=False, keep_attn_side=False)
-                h_cur, p_cur, _ = layer.forward(h_cur, p_cur, lora_map.get(L, {}), state)
+                h_cur, p_cur, store = layer.forward(h_cur, p_cur, lora_map.get(L, {}), state)
+                if route_dst is not None:
+                    if sort_by_w:
+                        route_dst[int(L)] = [
+                            _sorted_route_i16(store["idx"][r], store["w"][r]) for r in range(len(h_cur))
+                        ]
+                    else:
+                        route_dst[int(L)] = [np.asarray(store["idx"][r], dtype=np.int16) for r in range(len(h_cur))]
+                if weight_dst is not None:
+                    weight_dst[int(L)] = [np.asarray(store["w"][r], dtype=np.float32) for r in range(len(h_cur))]
             return h_cur, p_cur
 
         def run_coda(hs_in, pres_in, sel_in, adapted):
@@ -1514,9 +1599,10 @@ class LoopModel(T.Model):
             return run_stack(self.coda, hs_in, pres_in, cmap)
 
         # 1. Shared prelude (and pass-0 / teacher when stem host-RAM cache is enabled)
+        p0_routes = None
         if self._can_use_stem_cache(comp):
-            state, anchor, sel0, s0, sel_p0, t_pair = self._resolve_stem_batch(
-                rows, scale, need_teacher=(1 in depths)
+            state, anchor, sel0, s0, sel_p0, t_pair, p0_routes = self._resolve_stem_batch(
+                rows, scale, need_teacher=(1 in depths), include_p0_routes=True
             )
         else:
             hs, pres, state = self._load_rows(rows, comp)
@@ -1526,19 +1612,21 @@ class LoopModel(T.Model):
             s0 = sel_p0 = t_pair = None
 
         out = {}
-        max_d = max(depths) if depths else 0
         need_s0 = max_d >= 1 or include_anchor_t2
         if need_s0:
             # Pass 0 (stock core, shared by T=1, T=2..max_d, and anchor_t2)
             if s0 is None:
                 state["selected"] = list(sel0)
-                hs, pres = run_stack(self.core, anchor[0], anchor[1], {})
+                p0_dst = {} if want_rcap else None
+                hs, pres = run_stack(self.core, anchor[0], anchor[1], {}, route_dst=p0_dst, sort_by_w=True)
                 s0 = (hs, pres)
                 sel_p0 = list(state["selected"])
+                p0_routes = p0_dst
             else:
                 hs, pres = s0
             if 1 in depths:
                 out[1] = t_pair if t_pair is not None else run_coda(hs, pres, sel_p0, adapted=False)
+            pass_routes, pass_weights = {}, {}
             # Passes 1..max_d-1 (shared core_lora chain)
             for p in range(1, max_d):
                 q = self._q(p)
@@ -1547,10 +1635,19 @@ class LoopModel(T.Model):
                       for r in range(len(hs))]
                 pres = anchor[1]
                 state["selected"] = list(sel0)
-                hs, pres = run_stack(self.core, hs, pres, self.loop["core_lora"])
+                pr_p = {} if want_rcap else None
+                pw_p = {} if want_rcap else None
+                hs, pres = run_stack(self.core, hs, pres, self.loop["core_lora"], route_dst=pr_p, weight_dst=pw_p)
+                if want_rcap:
+                    pass_routes[int(p)] = pr_p
+                    pass_weights[int(p)] = pw_p
                 sel_p = list(state["selected"])
                 if (p + 1) in depths:
                     out[p + 1] = run_coda(hs, pres, sel_p, adapted=True)
+            if want_rcap and p0_routes:
+                router_capture["p0_routes"] = p0_routes
+                router_capture["pass_routes"] = pass_routes
+                router_capture["pass_weights"] = pass_weights
 
         if include_control_t1:
             state["selected"] = list(sel0)
@@ -1570,10 +1667,12 @@ class LoopModel(T.Model):
 
         return out
 
-    def logprobs_multi(self, rows, lora, scale, depths, *, include_control_t1=False, include_anchor_t2=False):
+    def logprobs_multi(self, rows, lora, scale, depths, *, include_control_t1=False, include_anchor_t2=False,
+                       router_capture: dict | None = None):
         states = self.final_states_multi(rows, lora, scale, depths,
                                          include_control_t1=include_control_t1,
-                                         include_anchor_t2=include_anchor_t2)
+                                         include_anchor_t2=include_anchor_t2,
+                                         router_capture=router_capture)
         res = {}
         for k, (hs, pres) in states.items():
             lps = []
@@ -1586,7 +1685,8 @@ class LoopModel(T.Model):
         return res
 
     def rows_grads_fn(self, rows, lora, scale, head_fn, *, teacher=False, force_carry=False,
-                      carry_masks=None, elide_masks=None, prev_pass=False, on_teacher_ready=None):
+                      carry_masks=None, elide_masks=None, prev_pass=False, on_teacher_ready=None,
+                      collect_router_traces: list | None = None):
         """Generic looped rows_grads: head_fn(i, h, pre, teacher_state_or_None) -> (d h, d pre, info) per row.
         Returns [(LoRA grads, info)] in row order with info['loop_grads'] = {flat key: fp32}."""
         comp = self._comp_for(lora, scale)
@@ -1603,13 +1703,16 @@ class LoopModel(T.Model):
                     anchor_precomputed=(anchor, sel0),
                 )
             else:
-                state, anchor, sel0, s0, sel_p0, t_pair = self._resolve_stem_batch(rows, scale, need_teacher=teacher)
+                state, anchor, sel0, s0, sel_p0, t_pair, p0_routes_pre = self._resolve_stem_batch(
+                    rows, scale, need_teacher=teacher, include_p0_routes=True
+                )
                 if teacher and t_pair is not None and on_teacher_ready is not None:
                     on_teacher_ready(t_pair)
                 hs, pres, ctx = self._forward_rows(
                     None, None, state, lora, scale, keep=True, force_carry=force_carry,
                     carry_masks=carry_masks, elide_masks=elide_masks,
                     stem_precomputed=(anchor, sel0, s0, sel_p0),
+                    p0_routes_precomputed=p0_routes_pre,
                 )
             if not ctx["visits"]:
                 raise ValueError("nothing to train at this depth (stem mode at T = 1)")
@@ -1645,6 +1748,9 @@ class LoopModel(T.Model):
         finally:
             self._last_prev_states = (None, None)
         del hs, pres, th, tp, ph, pp
+        p0_routes_ctx = ctx.pop("p0_routes", None) or {}
+        pass_routes_ctx = ctx.pop("pass_routes", None) or {}
+        pass_weights_ctx = ctx.pop("pass_weights", None) or {}
         for _k in ("s0", "sel_p0", "s_prev", "sel_prev"):
             ctx.pop(_k, None)
         mx.clear_cache()
@@ -1656,10 +1762,23 @@ class LoopModel(T.Model):
                                                                                        state["d_shared_kv"][i])
             self.last_d_shared_kv = state.pop("d_shared_kv")
         flips = block.STATS["route_flips_recompute"] - flips0
+        n_exp = int(self.cfg.get("n_routed_experts", self.cfg.get("num_experts", 256)))
         out = []
         for i in range(len(rows)):
+            rmask_i = infos[i].pop("_router_mask", None)
+            r_drift_i = {}
+            if p0_routes_ctx and pass_routes_ctx:
+                p0_i = {L: v[i] for L, v in p0_routes_ctx.items()}
+                pr_i = {p: {L: lv[i] for L, lv in pmap.items()} for p, pmap in pass_routes_ctx.items()}
+                pw_i = {p: {L: lv[i] for L, lv in pmap.items()} for p, pmap in pass_weights_ctx.items()}
+                r_drift_i = router_pass_stats(
+                    p0_i, pr_i, pw_i, token_masks=[rmask_i], n_experts=n_exp
+                )
+                if collect_router_traces is not None:
+                    collect_router_traces.append((p0_i, pr_i, pw_i, rmask_i))
             infos[i].update(route_flips_recompute=flips, loop_grads=self._loop_grads_np(lg[i]) if self.loop else {},
-                            route_idx={L: np.array(v[i]).astype(np.int16) for L, v in routes.items()})
+                            route_idx={L: np.array(v[i]).astype(np.int16) for L, v in routes.items()},
+                            router_drift=r_drift_i)
             out.append((per[i], infos[i]))
         return out
 

@@ -96,6 +96,9 @@ class SFTConfig:
     span_shares: tuple[float, float, float] | None = None  # optional (think_share, stop_share, code_share) fixed-share CE
     deterministic_ret: bool = False  # balanced deterministic retention slot scheduling (eliminates short-trial kl=0 droughts)
     lora_round: str = ""  # optional "trainer" or "sushi" rounding alignment via block.set_lora_round
+    router_warn_jaccard: float = 0.25  # warn when recurrent pass mean Jaccard vs pass-0 drops below threshold
+    router_warn_load_entropy: float = 0.35  # warn when cross-token marginal expert-load normalized entropy collapses
+    router_warn_weight_entropy: float = 0.20  # warn when within-token combine-weight normalized entropy collapses
 
 
 def pass_groups(picks, rows_per_pass, pass_tokens=0, *, bfd=False):
@@ -398,6 +401,19 @@ def row_objective(r, cfg):
             "n_sup": n_sup}
 
 
+def supervised_router_mask(r: dict, cfg: SFTConfig | None = None, *, obj: dict | None = None) -> np.ndarray:
+    """Boolean mask [S] (S = len(input_ids) - 1) selecting causal hidden/router positions that predict supervised
+    assistant tokens (`ce_w > 0` on `sup` rows) or KL-anchored positions (`rel` on `ret` rows).
+    Prevents long user/tool prompt prefixes from diluting recurrent MoE router-drift & collapse telemetry."""
+    if obj is None:
+        obj = row_objective(r, cfg or SFTConfig())
+    return LP.supervised_router_mask_from_objective(r["input_ids"], obj)
+
+
+def _pool_step_router_stats(traces: list, n_experts: int) -> dict:
+    return LP.pool_router_traces(traces, n_experts)
+
+
 class LoopSFT:
     """The training loop over an in-memory LoopModel (stem mode) and row lists (dicts with entry, input_ids,
     loss_start, kind, mode, think_end, think_tokens)."""
@@ -583,7 +599,7 @@ class LoopSFT:
             if prog is not None:
                 mrec["prog"] = info.get("prog_sum", 0.0)
             metrics.append(mrec)
-            return dh, dpre, {}
+            return dh, dpre, {"_router_mask": supervised_router_mask(r, cfg, obj=o)}
         return head_fn
 
     def need_teacher(self):
@@ -614,7 +630,7 @@ class LoopSFT:
         ane_on = self._ane_teacher.begin_step(self.step, cfg, m)
         lora_frozen = bool(cfg.freeze_lora_steps > 0 and self.step < cfg.freeze_lora_steps and not cfg.control)
         drop_rng = random.Random(cfg.seed * 2_000_033 + self.step + 0x9E3779B9)
-        acc, metrics, depths, carries, elides = None, [], [], [], []
+        acc, metrics, depths, carries, elides, r_traces = None, [], [], [], [], []
         for rows, depth in self.plan(self.step):
             m.passes = depth
             depths.append(depth)
@@ -667,6 +683,7 @@ class LoopSFT:
             res = m.rows_grads_fn(rows, self.none, cfg.scale, self._head(rows, metrics, elide_masks=ems),
                                   teacher=want_t,
                                   force_carry=fc, carry_masks=cms, elide_masks=ems, prev_pass=need_prev,
+                                  collect_router_traces=r_traces,
                                   **extra_kw)
             for _, info in res:
                 if info["route_flips_recompute"]:
@@ -751,6 +768,19 @@ class LoopSFT:
         sc = m.stem_cache_stats() if hasattr(m, "stem_cache_stats") else None
         if sc and sc.get("budget_gb", 0.0) > 0.0:
             rec["stem_cache"] = sc
+        if r_traces and not cfg.control:
+            n_exp = int(m.cfg.get("n_routed_experts", m.cfg.get("num_experts", 256)))
+            r_stats = _pool_step_router_stats(r_traces, n_exp)
+            if r_stats:
+                rec["router"] = r_stats
+                r_warns = LP.router_drift_warnings(
+                    r_stats,
+                    min_jaccard_vs_p0=cfg.router_warn_jaccard,
+                    min_load_entropy_norm=cfg.router_warn_load_entropy,
+                    min_weight_entropy_norm=cfg.router_warn_weight_entropy,
+                )
+                if r_warns:
+                    rec["router_warnings"] = r_warns
         return rec
 
     # ---- checkpoints
@@ -871,9 +901,12 @@ def val_nll(model, rows, depths, scale=2.0, batch=2, *, zero_gates=False, batch_
 
 
 def val_nll_multi(model, rows, depths, scale=2.0, batch=2, *, batch_tokens=0,
-                  include_control_t1=False, include_anchor_t2=False, pack_bfd=False):
+                  include_control_t1=False, include_anchor_t2=False, pack_bfd=False,
+                  router_out: dict | None = None):
     """Bit-exact shared-chain version of calling val_nll separately across `depths`, control_t1, and anchor_t2.
-    Returns {key: mean_nll} for each int in `depths` plus optional 'control_t1' and 'anchor_t2'."""
+    Returns {key: mean_nll} for each int in `depths` plus optional 'control_t1' and 'anchor_t2'.
+    When `router_out` (a dict) is supplied and max(depths) >= 2 in stem mode, populates validation-set
+    recurrent MoE router-drift & expert-load collapse diagnostics over supervised token positions."""
     depths = list(dict.fromkeys(int(d) for d in depths))
     if (not model.stem) or model.control or float(model.loop_cd_omega) != 0.0:
         out = val_nll(model, rows, depths, scale, batch, batch_tokens=batch_tokens, pack_bfd=pack_bfd) if depths else {}
@@ -889,10 +922,21 @@ def val_nll_multi(model, rows, depths, scale=2.0, batch=2, *, batch_tokens=0,
     none = {L: {} for L in model.layers}
     keys = list(depths) + (["control_t1"] if include_control_t1 else []) + (["anchor_t2"] if include_anchor_t2 else [])
     vals = {k: [] for k in keys}
+    want_router = router_out is not None and any(d >= 2 for d in depths)
+    val_traces = []
     for grp in pass_groups(rows, batch, batch_tokens, bfd=pack_bfd):
+        rcap = {} if want_router else None
         res = model.logprobs_multi(grp, none, scale, depths,
                                    include_control_t1=include_control_t1,
-                                   include_anchor_t2=include_anchor_t2)
+                                   include_anchor_t2=include_anchor_t2,
+                                   router_capture=rcap)
+        if want_router and rcap and rcap.get("p0_routes") and rcap.get("pass_routes"):
+            p0_b, pr_b, pw_b = rcap["p0_routes"], rcap["pass_routes"], rcap.get("pass_weights") or {}
+            for i_r, r_row in enumerate(grp):
+                p0_i = {L: v[i_r] for L, v in p0_b.items()}
+                pr_i = {p: {L: lv[i_r] for L, lv in pmap.items()} for p, pmap in pr_b.items()}
+                pw_i = {p: {L: lv[i_r] for L, lv in pmap.items()} for p, pmap in pw_b.items()}
+                val_traces.append((p0_i, pr_i, pw_i, supervised_router_mask(r_row)))
         for k in keys:
             for r, lp in zip(grp, res[k]):
                 lp = np.asarray(lp, np.float64)
@@ -903,6 +947,10 @@ def val_nll_multi(model, rows, depths, scale=2.0, batch=2, *, batch_tokens=0,
                 if lp.size == 0:
                     continue
                 vals[k].append(float(-np.mean(lp)))
+    if want_router and val_traces:
+        n_exp = int(model.cfg.get("n_routed_experts", model.cfg.get("num_experts", 256)))
+        router_out.clear()
+        router_out.update(_pool_step_router_stats(val_traces, n_exp))
     return {k: (float(np.mean(v)) if v else None) for k, v in vals.items()}
 
 

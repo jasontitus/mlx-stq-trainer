@@ -156,7 +156,11 @@ tools/with_gpu_lock.sh loop-sft-ctl -- python tools/loop_sft_train.py --pack $VI
   at 0: the trained LoRA without the looped state) and `loop_gain_by_T` = gates0 − trained. **Pre-registered rule:**
   `loop_gain_by_T["2"]` ≥ 0.01 nats/token by step 100, else stop: the control is not needed. Step lines also carry
   `gate_budget` (Σ gate lr so far) and `entry.pN.gs_budget_frac` (≈1: pushed one way every step; ≈0: unused), plus
-  `grad_norm_entry` / `grad_norm_lora`.
+  `grad_norm_entry` / `grad_norm_lora`. On recurrent runs (`T >= 2`), both `step` and `val`/`probe_val` lines also record
+  `router` (`jaccard_vs_p0`, `min_layer_jaccard_vs_p0`, `jaccard_vs_prev`, `top1_vs_p0`, `weight_entropy_norm`,
+  `load_entropy_norm`, `top_k_expert_share`, `min_active_experts`) over supervised/KL-anchored positions, plus
+  `router_warnings` if routing drifts below `--router-warn-jaccard` (`0.25`), `--router-warn-load-entropy` (`0.35`), or
+  `--router-warn-weight-entropy` (`0.20`); see [XRAY_CANARY_AND_ROUTER_TELEMETRY.md](XRAY_CANARY_AND_ROUTER_TELEMETRY.md).
 - **Resume** refuses a checkpoint whose config (e.g. `--control`, `--steps`, `--seed`, lrs) or training rows differ.
 - **Resume:** `--resume runs/loop-sft/ckpt/step-NNNNNN`.
 - **Checkpoints:** saves are atomic (written to a temporary directory and renamed), so a crash never leaves a
@@ -198,3 +202,4 @@ python tools/loop_eval.py --pack $VIEW --entries evalset/entries --items evalset
 - **Teacher-forced reads only.** Looped Qwen's real verdicts came from generation on public benchmarks. A DeepSeek equivalent needs a looped decoder. Qwen got one by patching mlx-serve (`patches/mlx-serve-looped-qwen38/looped.zig`), and sushi is an mlx-serve fork, so the same route through its MLX path (`for (0..layers) passLayer`) is the likely next step.
 - **Short rows.** Rows are at most about 2k tokens because entries cost about 45 KB per token. That favours direct and low-effort rows, which is where looped Qwen v3 turned direct-mode regressions into wins once KL-on-all was on. Its long-reasoning failure mode (early `</think>` at xhigh) is the risk to watch when thinking rows are added.
 - **Metal-XRay STQ fastpath & two-Mac async eval offload (`EXL3_METAL_XRAY_FAST=1`, `EXL3_SKIP_VAL=1`).** On `128 GB` Apple Silicon Macs training `STQ-2.7bpw` (`DeepSeek-V4.1-Flash-1214`), see [METAL_XRAY_FASTPATH.md](METAL_XRAY_FASTPATH.md) for the `1.494×` custom Metal FWHT-128 + mixed-input `fp16 -> fp32` MMA kernel fastpath (`-35%` peak GPU memory), internal-NVMe `EXL3_TRAIN_CACHE_GB=24` page-cache sizing, and zero-pause async validation offload.
+- **Recurrent MoE router telemetry & adversarial X-Ray canary gate.** See [XRAY_CANARY_AND_ROUTER_TELEMETRY.md](XRAY_CANARY_AND_ROUTER_TELEMETRY.md) for `StemHostCache`-persistent router-drift/collapse monitoring above `L20`, `tools/xray_canary_gate.py` prime/unaligned/OOB kernel verification, and the sealed holdout results for the dedicated `T=1` (`--control`) `DeepSeek-V4.1-Flash-1214` 12-language X-Ray adapter.

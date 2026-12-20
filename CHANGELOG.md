@@ -15,6 +15,22 @@ This file tracks cross-repository fixes, optimizations, evaluation harness updat
 
 ---
 
+## [2026-12-19] Recurrent MoE Router-Drift Telemetry, Adversarial X-Ray Canary Gate & `1214` `T=1` X-Ray Adapter Benchmarks
+
+### 1. Training Diagnostics & Benchmark Integrity Guardrails *(Bit-Exact — Zero Weight or `--resume` Drift)*
+- **Recurrent MoE Router-Drift & Collapse Telemetry (`src/exl3_mlx/router_telemetry.py`, `loop.py`, `loop_sft.py`, `tools/loop_sft_train.py`):**
+  - Added per-pass (`p1`, `p2`, ...) MoE router diagnostics (`jaccard_vs_p0`, `min_layer_jaccard_vs_p0`, `jaccard_vs_prev`, `top1_vs_p0`, `weight_entropy_norm`, `load_entropy_norm`, `top_k_expert_share`, `max_expert_share`, `mean_active_experts`, `min_active_experts`) and configurable warnings (`--router-warn-jaccard 0.25`, `--router-warn-load-entropy 0.35`, `--router-warn-weight-entropy 0.20`) on both training `step` and multi-depth `val` / `probe_val` records (`0` extra GPU dispatches, `0` RNG draws).
+  - Persists weight-sorted `int16` pass-0 core routes (`p0_route_<L>`) inside `StemHostCache` (and `LayerStream` `PersistentStems` `first.safetensors`) so cached steps retain exact pass-0 baselines, masks strictly to causal supervised/KL hidden indices `(loss_start - 1) + rel_active` to prevent prompt-prefix dilution, pools mixed-depth (`T=2` + `T=3`) micro-batches cleanly, and preserves `100%` `--resume` backward compatibility with existing checkpoints.
+- **Adversarial Prime / Unaligned-Stride / OOB / Immutability Canary Gate (`src/exl3_mlx/xray_canary.py`, `tools/xray_canary_gate.py`):**
+  - Added non-benchmark 1D/2D/3D execution canaries (`1`, `7`, `19` sub-SIMD, `131` prime, `(5, 131)` unaligned `float4` row stride, `259`, `bench_n - 1`, `bench_n + 3` = `4099`, plus high-dynamic-range `950.0` `fp16`-overflow detection) with `-31337.125` output pre-poisoning, 256-byte-aligned (`64`-float) NaN/sentinel head & tail OOB guard bands, bitwise input immutability checks, C11/ARM64-NEON `.dylib` + `mx.fast.metal_kernel` GPU runners, advisory-only specialization smell auditing, and fail-closed `gate_abba_result` promotion (`tests/test_router_drift_and_canary.py`).
+  - Isolated `tests/conftest.py` `_power_ok` to inspect `sys.modules.get("test_r0_gaw")` rather than eagerly importing `mlx.core` in headless/CPU-only test runs.
+
+### 2. Dedicated `T=1` (`--control`) `DeepSeek-V4.1-Flash-1214` 12-Language X-Ray Adapter (`step-000048`)
+- Trained and exported non-looped `T=1` (`--control`, `L24–35` core + `L36–37` coda rank-16 LoRAs, warm-started from `step-000240`) across `901` decontaminated 12-language `1214` X-Ray traces using boundary-20 pre-caching + `H128-QMM` (`val_32` NLL `3.4760 -> 0.4662`).
+- Hardware-verified sealed holdouts vs. Stock `DeepSeek-V4.1-Flash-1214` (`T=1`, `0` GPU co-residency): **`val_m3_36` Metal-3 = `11/36` (`30.6%`) Turn-1 -> `17/36` (`47.2%`) Turn-2 -> `18/36` (`50.0%`) Turn-3** (`22/36` [`61.1%`] correct at `2.22×` geomean vs. Stock `2/36` Turn-1 / `4/36` [`11.1%`] Turn-3); **`cpu-xray` 12-task multi-language = `7/12` (`58.3%`) Turn-1 -> `9/12` (`75.0%`, `13.15×` geomean) Turn-2** (vs. Stock `4/12` -> `6/12` [`50.0%`]); **`panel11` general retention = `9/11` (`81.8%`, `0` incomplete, `-14.6%` tokens)** (vs. Stock `8/11`). Full dossier: [`docs/XRAY_CANARY_AND_ROUTER_TELEMETRY.md`](docs/XRAY_CANARY_AND_ROUTER_TELEMETRY.md).
+
+---
+
 ## [2026-12-16] Metal-XRay Custom STQ Kernels (`1.494×`) & Zero-Pause Async Eval Offload
 
 ### Training & Evaluation Speedups *(Opt-In via Env Vars — Defaults Unchanged)*

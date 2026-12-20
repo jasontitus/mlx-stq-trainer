@@ -73,6 +73,12 @@ def parse_args(argv=None):
                     help="vNext balanced deterministic retention slot scheduling (eliminates short-trial kl=0 streaks)")
     ap.add_argument("--lora-round", default="", choices=["", "trainer", "sushi"],
                     help="optional LoRA rounding alignment ('sushi' matches dsv41_model.zig bf16 boundary rounding)")
+    ap.add_argument("--router-warn-jaccard", type=float, default=0.25,
+                    help="warn when recurrent pass MoE Jaccard vs pass-0 drops below this threshold (0 disables)")
+    ap.add_argument("--router-warn-load-entropy", type=float, default=0.35,
+                    help="warn when recurrent pass cross-token marginal expert-load normalized entropy drops below this")
+    ap.add_argument("--router-warn-weight-entropy", type=float, default=0.20,
+                    help="warn when recurrent pass within-token top-k combine-weight normalized entropy drops below this")
     ap.add_argument("--lr", type=float, default=1e-4, help="entry mixers A/B and gm (gs uses lr * --gate-lr-mult)")
     ap.add_argument("--gate-lr-mult", type=float, default=15.0,
                     help="entry gs gate trains at lr * this")
@@ -260,7 +266,10 @@ def main(argv=None):
                       pack_bfd=bool(a.pack_bfd),
                       span_shares=(tuple(float(x) for x in a.span_shares.split(",")) if a.span_shares.strip() else None),
                       deterministic_ret=bool(a.deterministic_ret),
-                      lora_round=a.lora_round)
+                      lora_round=a.lora_round,
+                      router_warn_jaccard=a.router_warn_jaccard,
+                      router_warn_load_entropy=a.router_warn_load_entropy,
+                      router_warn_weight_entropy=a.router_warn_weight_entropy)
     tr = S.LoopSFT(model, sup, ret, cfg, out, log=log)
     if tr.warmstart_info and not a.resume:
         log({"event": "warmstart", **tr.warmstart_info})
@@ -307,7 +316,10 @@ def main(argv=None):
         return val_record(model, val if rows is None else rows, depths, a.scale, a.pass_tokens, a.control, step, event,
                           warmstarted=bool(a.warmstart_loop or a.warmstart_entry),
                           long_rows=long_val if event == "val" else None, long_edges=long_edges,
-                          stock_t1_cache=stock_t1_cache, pack_bfd=bool(a.pack_bfd))
+                          stock_t1_cache=stock_t1_cache, pack_bfd=bool(a.pack_bfd),
+                          router_warn_jaccard=a.router_warn_jaccard,
+                          router_warn_load_entropy=a.router_warn_load_entropy,
+                          router_warn_weight_entropy=a.router_warn_weight_entropy)
 
     if val and tr.step == 0:
         log(val_rec(0))
@@ -335,7 +347,8 @@ def main(argv=None):
 
 
 def val_record(model, rows, depths, scale, pass_tokens, control, step, event="val", *, warmstarted=False,
-               long_rows=None, long_edges=(), stock_t1_cache=None, pack_bfd=False):
+               long_rows=None, long_edges=(), stock_t1_cache=None, pack_bfd=False,
+               router_warn_jaccard=0.25, router_warn_load_entropy=0.35, router_warn_weight_entropy=0.20):
     """One val / probe-val log record, including v4 Open-Channel diagnostics:
     nll_t1_control (1-pass same-LoRA), nll_by_T_anchor, state_gain_t2 = NLL(anchor_only) - NLL(T=2),
     loop_vs_t1_control_t2 = NLL(T=1 control) - NLL(T=2), and entry gate tanh stats (mean|tanh(gs)|, p95, max).
@@ -352,9 +365,11 @@ def val_record(model, rows, depths, scale, pass_tokens, control, step, event="va
     cached_t1 = stock_t1_cache.get(cache_key) if can_cache_t1 else None
     run_eff = [t for t in run if not (t == 1 and cached_t1 is not None)]
     want_abl = bool((not control) and loop_ts)
+    router_val = {}
     if want_abl:
         multi = S.val_nll_multi(model, rows, run_eff, scale, batch_tokens=pass_tokens,
-                                include_control_t1=True, include_anchor_t2=True, pack_bfd=pack_bfd)
+                                include_control_t1=True, include_anchor_t2=True, pack_bfd=pack_bfd,
+                                router_out=router_val)
         nll_by_T = {t: (cached_t1 if (t == 1 and cached_t1 is not None) else multi[t]) for t in run}
         t1_ctl = multi["control_t1"]
         anc = {2: multi["anchor_t2"]}
@@ -380,6 +395,16 @@ def val_record(model, rows, depths, scale, pass_tokens, control, step, event="va
             rec["gs1_tanh_p95"] = estats["p1"]["gs_tanh_p95"]
         if "p2" in estats:
             rec["gs2_tanh_mean_abs"] = estats["p2"]["gs_tanh_mean_abs"]
+        if router_val:
+            rec["router"] = router_val
+            r_warns = LP.router_drift_warnings(
+                router_val,
+                min_jaccard_vs_p0=router_warn_jaccard,
+                min_load_entropy_norm=router_warn_load_entropy,
+                min_weight_entropy_norm=router_warn_weight_entropy,
+            )
+            if r_warns:
+                rec["router_warnings"] = r_warns
     if long_rows:
         lt = [1] if init else [2]
         by = {}
