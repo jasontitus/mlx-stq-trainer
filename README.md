@@ -13,6 +13,26 @@ Recurrent-depth (`Looped DeepSeek-V4.1-Flash-1017`) trainer, `vLLM` serving plug
 
 ---
 
+## Non-Looped (`T=1`) `DeepSeek-V4.1-Flash-1214` X-Ray Code & Metal Optimization Adapter
+
+Using `loop_sft_train.py --control` (`T=1` single-pass, rank-16 LoRAs over `core` `L24–35` + `coda` `L36–37`, `~31.5M` trainable parameters streamed at `STQ 2.7 bpw` on a 128 GB Mac Studio M1 Ultra), we trained a dedicated hardware-optimization adapter paired with **[`cpu-xray`](https://github.com/jasontitus/cpu-xray)** and **[`metal-xray`](https://github.com/jasontitus/metal-xray)**:
+
+- **Hugging Face Adapter Repo (`Stage-1` root + `stage3_elite/`):** **[`sliderforthewin/DeepSeek-V4.1-Flash-1214-XRay-T1-Sushi`](https://huggingface.co/sliderforthewin/DeepSeek-V4.1-Flash-1214-XRay-T1-Sushi)**
+- **Full Benchmark Receipt (`Stock Cloud FP8 vs. Fine-Tuned`):** **[`docs/results/deepseek-1214-xray-t1-stock-vs-ft.json`](docs/results/deepseek-1214-xray-t1-stock-vs-ft.json)**
+- **Writeups & Wall-Clock Charts:**
+  - [Optimizing C, Rust, C++, Zig, and Python Locally with CPU X-Ray](https://blog.tiltastech.com/projects/optimizing-code-with-cpu-xray/)
+  - [Optimizing Apple Silicon Metal Kernels Locally with Metal X-Ray](https://blog.tiltastech.com/projects/optimizing-metal-kernels-with-metal-xray/)
+- **Measured Wall-Clock Lift Over Unmodified `Stock DeepSeek-V4.1-Flash-1214`:**
+  - **5-Language CPU Holdout (`C11`, `Safe Rust`, `C++20`, `Zig`, `Python` on idle 64 GB Apple M2 Max):** **`33.3%` (`4/12`) Stock Cloud FP8 1-try / `50.0%` (`6/12`) Turn-2 → `75.0%` (`9/12`) Fine-Tuned + `cpu-xray`** (`11.9×` wall-clock geometric mean across 9 wins, including `8.2×` Zig `ReleaseFast`, `7.0×` & `5.0×` C `-O2`, and `1.9×` Safe Rust `--release`; `Rust & C++` jumped `1/4 → 3/4`).
+  - **Local `STQ 2.7 bpw` Metal-3 GPU Holdout (`36` shaders on idle M4 Pro):** **`11.1%` (`4/36`) Stock → `50.0%` (`18/36`) Stage-1 Fine-Tuned** (`+38.9 pp`, `4.5×` more verified-fast kernels).
+  - **Zero-Shot Transfer to Full `475 GiB` Native-FP8 `vLLM` (`4× H200`, `dsv41_loop` `DSV41_LOOP_CONTROL_T1=1`):** **`50.0%` (`20/40`, `7` length stalls) Matched Stock `T=1` (`DSV41_LOOP_ZERO=1`) → `72.5%` (`29/40`, `0` stalls, `9.8×` median GPU wall-clock speedup on M2 Max) Stage-3 Elite (`stage3_elite/`)**.
+- **One-Line Full-Stack Install (`128 GB+` Mac — installs `cpu-xray` / `metal-xray` + `Sushi` + `STQ 2.7 bpw` base pack + X-Ray adapter):**
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/jasontitus/cpu-xray/main/install.sh | bash -s -- --with-deepseek
+  ```
+
+---
+
 An experimental port of [UnstableLlama/exl3-qlora](https://github.com/UnstableLlama/exl3-qlora)
 with real EXL3 Metal decoding, activation gradients, streamed experts and a usable
 DeepSeek V4.1 adapter workflow.

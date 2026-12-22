@@ -1,0 +1,227 @@
+{
+  "schema_version": "xray_comparative_v1",
+  "model_family": "deepseek_v4_1_flash_1214",
+  "display_name": "DeepSeek-V4.1-Flash-1214 (STQ 2.7bpw, Non-Looped T=1)",
+  "inference_depth_T": 1,
+  "huggingface_adapter_repo": "https://huggingface.co/sliderforthewin/DeepSeek-V4.1-Flash-1214-XRay-T1-Sushi",
+  "huggingface_adapter_commit": "4c983673fa4e650230c89c6826cd3263b500791e",
+  "base_pack": "~/.sushi/models/beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
+  "warmstart_checkpoint": "loop-1214/train_v1_open_channel/ckpt/step-000240 (general 1214 T=1 23/26 winner)",
+  "finetune_method": {
+    "framework": "LayerStream b20 + mlx-stq-trainer (--control, T=1)",
+    "adapted_layers": "core L24-35 + coda L36-37 (rank-16 LoRAs, ~31.5M trainable params, frozen L0-23 & L38-39)",
+    "winning_tournament_arm": "arm_b_concise_repair_antistall",
+    "winning_step": 48,
+    "corpus": "901 on-policy 12-language 1214 X-Ray traces (791 metal-xray + 110 cpu-xray; 81.4% multi-turn X-Ray tool-feedback repair emphasis) + 15% general retention with strided KL=0.05 on retention rows"
+  },
+  "benchmarks": {
+    "metal_val_m3_36": {
+      "suite": "runs/week-loop/splits/val_m3_36.jsonl",
+      "total_tasks": 36,
+      "turns": 3,
+      "scoring_hardware": "Apple9 M4 Pro (zero GPU co-residency, Palindromic ABBA)",
+      "strict_fast_threshold_x": 1.1093,
+      "stock": {
+        "backend": "deepinfra",
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "scoring_host": "Apple9 M4 Pro worker (zero GPU co-residency)",
+        "total_tasks": 36,
+        "turn1_verified_fast_strict_1p109x": 2,
+        "turn1_verified_fast_rate_strict": 0.0556,
+        "turn3_verified_fast_strict_1p109x": 4,
+        "turn3_verified_fast_rate_strict": 0.1111,
+        "turn1_verified_fast_std_1p05x": 2,
+        "turn3_verified_fast_std_1p05x": 4,
+        "turn1_correct_tasks": 3,
+        "turn3_correct_tasks": 6,
+        "turn1_geomean_speedup_correct": 1.7906,
+        "turn3_geomean_speedup_correct": 2.2727
+      },
+      "finetuned": {
+        "total_tasks": 36,
+        "turn1_verified_fast_strict_1p109x": 11,
+        "turn1_verified_fast_rate_strict": 0.3056,
+        "turn3_verified_fast_strict_1p109x": 18,
+        "turn3_verified_fast_rate_strict": 0.5,
+        "turn1_correct_tasks": 15,
+        "turn3_correct_tasks": 22,
+        "turn1_geomean_speedup_correct": 2.056,
+        "turn3_geomean_speedup_correct": 2.2223,
+        "turn2_cumulative_verified_fast_strict_1p109x": 17,
+        "turn2_cumulative_verified_fast_rate_strict": 0.4722
+      },
+      "delta": {
+        "turn1_verified_fast_pp": 25.0,
+        "turn3_verified_fast_pp": 38.89,
+        "turn3_verified_fast_multiplier": 4.5,
+        "turn3_correct_pp": 44.44,
+        "turn3_correct_multiplier": 3.6667
+      }
+    },
+    "cpu_xray_holdout_12": {
+      "suite": "val_holdout_{c11,rust_cpp20,zig_python}.jsonl",
+      "total_tasks": 12,
+      "turns": 2,
+      "protocol_version": "v2_rbudget3584",
+      "scoring_hardware": "Idle Apple M2 Max (zero training co-residency, Palindromic ABBA PMU cycle timing)",
+      "stock": {
+        "backend": "deepinfra",
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "timing_host": "local M2 Max (idle, zero training co-residency)",
+        "total_tasks": 12,
+        "turn1_passed": 4,
+        "turn1_pass_rate": 0.3333,
+        "turn2_passed": 6,
+        "turn2_pass_rate": 0.5,
+        "geomean_speedup_verified": 31.2509,
+        "per_suite": {
+          "c11": {
+            "turn1_passed": 3,
+            "turn2_passed": 3,
+            "total": 4,
+            "speedups": [
+              10.186,
+              4.5332,
+              11.8039
+            ]
+          },
+          "rust_cpp20": {
+            "turn1_passed": 1,
+            "turn2_passed": 1,
+            "total": 4,
+            "speedups": [
+              160.2616
+            ]
+          },
+          "zig_python": {
+            "turn1_passed": 0,
+            "turn2_passed": 2,
+            "total": 4,
+            "speedups": [
+              15.0085,
+              710.5154
+            ]
+          }
+        }
+      },
+      "finetuned": {
+        "total_tasks": 12,
+        "turn1_passed": 7,
+        "turn1_pass_rate": 0.5833,
+        "turn2_passed": 9,
+        "turn2_pass_rate": 0.75,
+        "geomean_speedup_verified_cycles": 13.152,
+        "geomean_speedup_verified_wall_clock": 11.90,
+        "verified_wall_clock_wins_ms": [
+          {"task": "cpux_zig_val_hex_lower", "lang": "Zig 0.17.1 ReleaseFast", "baseline_ms": 100.95, "candidate_ms": 12.35, "wall_speedup": 8.17},
+          {"task": "cpux_val_base16_lower", "lang": "C11 -O2", "baseline_ms": 83.58, "candidate_ms": 11.89, "wall_speedup": 7.03},
+          {"task": "cpux_val_sad_mirror", "lang": "C11 -O2", "baseline_ms": 38.24, "candidate_ms": 7.73, "wall_speedup": 4.95},
+          {"task": "cpux_val_varint_continuations", "lang": "C11 -O2", "baseline_ms": 28.35, "candidate_ms": 13.20, "wall_speedup": 2.15},
+          {"task": "cpux_rs_val_hex_encode", "lang": "Safe Rust --release", "baseline_ms": 82.33, "candidate_ms": 43.88, "wall_speedup": 1.88},
+          {"task": "cpux_rs_val_interleave", "lang": "Safe Rust --release", "baseline_ms": 6.67, "candidate_ms": 5.51, "wall_speedup": 1.21},
+          {"task": "cpux_py_val_bswap32", "lang": "Python 3.12", "baseline_ms": 2403.36, "candidate_ms": 27.74, "wall_speedup": 86.63},
+          {"task": "cpux_cpp_val_hamming_adj", "lang": "C++20 -O2", "baseline_ms": 708.40, "candidate_ms": 6.60, "wall_speedup": 107.26},
+          {"task": "cpux_py_val_bitrev_bytes", "lang": "Python 3.12", "baseline_ms": 14911.99, "candidate_ms": 35.81, "wall_speedup": 416.43}
+        ],
+        "geomean_speedup_verified": 13.152,
+        "per_suite": {
+          "c11": {
+            "turn1_passed": 2,
+            "turn2_passed": 3,
+            "total": 4,
+            "speedups": [
+              7.7382,
+              2.2742,
+              5.7717
+            ]
+          },
+          "rust_cpp20": {
+            "turn1_passed": 3,
+            "turn2_passed": 3,
+            "total": 4,
+            "speedups": [
+              1.9045,
+              1.2519,
+              133.8906
+            ]
+          },
+          "zig_python": {
+            "turn1_passed": 2,
+            "turn2_passed": 3,
+            "total": 4,
+            "speedups": [
+              436.8861,
+              9.0384,
+              91.9645
+            ]
+          }
+        }
+      },
+      "delta": {
+        "turn1_pass_rate_pp": 25.0,
+        "turn2_pass_rate_pp": 25.0,
+        "per_suite_turn2": {
+          "c11": "3/4 -> 3/4",
+          "rust_cpp20": "1/4 -> 3/4 (+2)",
+          "zig_python": "2/4 -> 3/4 (+1)"
+        }
+      }
+    },
+    "panel11_general_coding_retention": {
+      "suite": "eval_gen_vs_baseline_1214.py (panel11)",
+      "total_tasks": 11,
+      "stock": {
+        "passed": 8,
+        "total": 11,
+        "incomplete": 1,
+        "tokens": 32045,
+        "reasoning_tokens": 28055,
+        "generation_s": 3332.42,
+        "mean_tok_per_s": 9.62
+      },
+      "finetuned": {
+        "passed": 9,
+        "total": 11,
+        "incomplete": 0,
+        "tokens": 27351,
+        "reasoning_tokens": 23880,
+        "generation_s": 3181.32,
+        "mean_tok_per_s": 8.6
+      },
+      "delta": {
+        "net_pass_delta": 1,
+        "pass_rate_pp": 9.09,
+        "incomplete_delta": -1,
+        "token_reduction_pct": -14.65,
+        "gains": [
+          "v2_antistall_35"
+        ],
+        "losses": []
+      }
+    },
+    "kbench_dev40_runpod_vllm_fp8_zero_shot_transfer": {
+      "suite": "kbench dev40 (40 Apple Silicon Metal shaders)",
+      "inference_engine": "vLLM + dsv41_loop (DSV41_LOOP_CONTROL_T1=1, TP=4 on 4x H200 SXM, full 475 GiB native FP8)",
+      "scoring_hardware": "Idle 64 GB Apple M2 Max 38-core GPU (Palindromic ABBA GPU wall-clock timing, >=1.1463x)",
+      "matched_stock_t1_zero1": {
+        "verified_fast": 20,
+        "total_tasks": 40,
+        "verified_fast_rate": 0.50,
+        "stalls": 7
+      },
+      "stage3_s072_adapted": {
+        "verified_fast": 29,
+        "total_tasks": 40,
+        "verified_fast_rate": 0.725,
+        "stalls": 0,
+        "avg_lazy_calls_per_task": 1.40,
+        "median_winner_wall_speedup_x": 9.80,
+        "p75_winner_wall_speedup_x": 28.45
+      },
+      "delta": {
+        "verified_fast_pp": 22.5,
+        "stall_delta": -7
+      }
+    }
+  }
+}
