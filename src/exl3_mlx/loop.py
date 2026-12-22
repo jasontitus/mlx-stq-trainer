@@ -34,6 +34,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import struct
 import warnings
 from collections import OrderedDict
 from dataclasses import asdict, dataclass
@@ -169,11 +170,82 @@ def entry_apply(anchor, s, gs, gm, a, b, *, force_carry=False, delta_rms_match=F
 
 
 def loop_cd(final, ref, omega):
-    """LoopCD-Hidden (looped-Qwen _apply_loop_cd, arXiv:2610.02185), inference only: the last pass's output pushed omega
+    """LoopCD-Hidden (looped-Qwen _apply_loop_cd, arXiv:2610.02185): the last pass's output pushed omega
     further from a reference pass's, final + omega * (final - ref) in fp32, its RMS matched to final's per (token,
     stream) over the hidden axis, rounded once to final's dtype. sushi's --loopcd-omega (dsv41_model.loopCd) op for op."""
     mf, rf = final.astype(mx.float32), ref.astype(mx.float32)
     return rms_match(mf + float(omega) * (mf - rf), mf).astype(final.dtype)
+
+
+def loop_cd_vjp(final, ref, omega, d_out, *, chunk=ENTRY_TOKEN_CHUNK):
+    """Exact token-chunked (d final, d ref) VJP of loop_cd(final, ref, omega) given upstream cotangent d_out."""
+    w = float(omega)
+    if w == 0.0:
+        return d_out, mx.zeros_like(ref)
+    df_parts, dr_parts = [], []
+    for c0 in range(0, final.shape[0], chunk):
+        prim = [final[c0:c0 + chunk], ref[c0:c0 + chunk]]
+        _, g = mx.vjp(lambda f_, r_, w=w: loop_cd(f_, r_, w), prim, [d_out[c0:c0 + chunk]])
+        mx.eval(*g)
+        df_parts.append(g[0])
+        dr_parts.append(g[1])
+    return mx.concatenate(df_parts, axis=0), mx.concatenate(dr_parts, axis=0)
+
+
+def _f32_to_bf16_words(arr: np.ndarray) -> np.ndarray:
+    """Round-to-nearest-even float32 -> uint16 BF16 words."""
+    u32 = np.asarray(arr, dtype=np.float32).view(np.uint32)
+    lsb = (u32 >> 16) & 1
+    rounding_bias = np.uint32(0x7FFF) + lsb
+    return ((u32 + rounding_bias) >> 16).astype(np.uint16)
+
+
+def save_halt_head_safetensors(
+    out_path: Path,
+    stream_w: np.ndarray,
+    w_halt: np.ndarray,
+    b_halt: np.ndarray,
+    *,
+    dtype: str = "BF16",
+    metadata: dict[str, str] | None = None,
+) -> dict:
+    """Write L35 Per-Token Adaptive Halting Head `halt_head.safetensors` in BF16 (~10.5 KB, 5,125 params) or F32."""
+    out_p = Path(out_path)
+    sw = np.asarray(stream_w, dtype=np.float32).reshape(4)
+    wh = np.asarray(w_halt, dtype=np.float32).reshape(-1)
+    bh = np.asarray(b_halt, dtype=np.float32).reshape(1)
+    if not (np.all(np.isfinite(sw)) and np.all(np.isfinite(wh)) and np.all(np.isfinite(bh))):
+        raise ValueError("Non-finite weights in halt_head")
+    tensors = [("b_halt", bh), ("stream_w", sw), ("w_halt", wh)]
+    hdr: dict = {"__metadata__": {str(k): str(v) for k, v in metadata.items()}} if metadata else {}
+    body = bytearray()
+    for name, arr in tensors:
+        lo = len(body)
+        if dtype == "BF16":
+            body.extend(_f32_to_bf16_words(arr).tobytes())
+            dt_tag = "BF16"
+        elif dtype == "F32":
+            body.extend(arr.astype("<f4").tobytes())
+            dt_tag = "F32"
+        else:
+            raise ValueError(f"Unsupported dtype: {dtype}")
+        hi = len(body)
+        hdr[name] = {"dtype": dt_tag, "shape": list(arr.shape), "data_offsets": [lo, hi]}
+    hdr_bytes = json.dumps(hdr, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    pad = (8 - (len(hdr_bytes) % 8)) % 8
+    if pad:
+        hdr_bytes += b" " * pad
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    with out_p.open("wb") as f:
+        f.write(struct.pack("<Q", len(hdr_bytes)))
+        f.write(hdr_bytes)
+        f.write(body)
+    return {
+        "path": str(out_p),
+        "bytes": out_p.stat().st_size,
+        "dtype": dtype,
+        "params": int(sw.size + wh.size + bh.size),
+    }
 
 
 def loop_cd_pass(omega, ref, passes):
@@ -840,11 +912,199 @@ def _host_to_mx(item) -> mx.array:
 
 
 def _host_nbytes(item) -> int:
-    return 0 if item is None else int(item[1].nbytes)
+    if item is None:
+        return 0
+    tag, payload = item
+    if tag in ("p0_routes", "p0_routes_ent"):
+        return sum(int(idx.nbytes + ef.nbytes + et.nbytes) for idx, ef, et in payload.values())
+    return int(payload.nbytes)
 
 
 def _stem_rec_bytes(rec: dict) -> int:
     return sum(_host_nbytes(v) for v in rec.values())
+
+
+def top_k_jaccard(idx_a: np.ndarray, idx_b: np.ndarray) -> np.ndarray:
+    """Per-token Jaccard overlap |A cap B| / |A cup B| = I / (2K - I) for top-K expert index arrays [S, K]."""
+    a = np.asarray(idx_a)
+    b = np.asarray(idx_b)
+    if a.shape != b.shape:
+        raise ValueError(f"top_k_jaccard shape mismatch: {a.shape} != {b.shape}")
+    if a.ndim != 2 or a.shape[0] == 0 or a.shape[1] == 0:
+        return np.zeros((a.shape[0] if a.ndim >= 1 else 0,), dtype=np.float32)
+    inter = np.sum(a[:, :, None] == b[:, None, :], axis=(1, 2), dtype=np.float32)
+    k = float(a.shape[1])
+    return inter / np.maximum(2.0 * k - inter, 1e-12)
+
+
+def _telemetry_token_mask(row: dict | None, seq_len: int) -> np.ndarray:
+    """Select supervised assistant positions [loss_start - 1 : seq_len) (respecting multi-turn loss_mask when present)
+    so prompt tokens do not dilute <think>/code routing drift; falls back to all tokens on retention/unmasked rows."""
+    if seq_len <= 0:
+        return np.zeros((0,), dtype=bool)
+    if not isinstance(row, dict) or row.get("kind", "sup") != "sup" or "loss_start" not in row:
+        return np.ones((seq_len,), dtype=bool)
+    ls0 = max(0, min(seq_len, int(row.get("loss_start", 1)) - 1))
+    mask = np.zeros((seq_len,), dtype=bool)
+    if row.get("loss_mask") is not None:
+        lm = np.asarray(row["loss_mask"][1:seq_len + 1], dtype=bool)
+        mask[:len(lm)] = lm
+        mask[:ls0] = False
+    else:
+        mask[ls0:] = True
+    return mask if bool(np.any(mask)) else np.ones((seq_len,), dtype=bool)
+
+
+def _per_token_stream_cosine(a: mx.array, b: mx.array, chunk: int = 2048) -> np.ndarray:
+    """Detached per-token mean cosine across mHC streams between [S, hc, D] (or [S, D]) activations as fp16 [S]."""
+    s = int(a.shape[0])
+    if s == 0:
+        return np.zeros((0,), dtype=np.float16)
+    parts = []
+    for c0 in range(0, s, chunk):
+        ac = mx.stop_gradient(a[c0:c0 + chunk]).astype(mx.float32)
+        bc = mx.stop_gradient(b[c0:c0 + chunk]).astype(mx.float32)
+        dot = mx.sum(ac * bc, axis=-1)
+        na = mx.sqrt(mx.sum(ac * ac, axis=-1))
+        nb = mx.sqrt(mx.sum(bc * bc, axis=-1))
+        cos = dot / (na * nb + 1e-12)
+        if cos.ndim == 2:
+            cos = mx.mean(cos, axis=-1)
+        parts.append(cos.astype(mx.float16))
+    out = mx.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
+    mx.eval(out)
+    return np.asarray(out, dtype=np.float16)
+
+
+def build_row_router_telemetry(core_layers, pass_routes, pass_cos, row: dict | None, row_idx: int) -> dict | None:
+    """Build token-summed MoE router Jaccard, router entropy, and hidden-state angular cosine raw counts for one row."""
+    core_list = list(core_layers)
+    if not core_list or not pass_routes or 0 not in pass_routes:
+        return None
+    p0_map = pass_routes[0]
+    first_l = core_list[0]
+    if first_l not in p0_map or row_idx >= len(p0_map[first_l]):
+        return None
+    seq_len = int(p0_map[first_l][row_idx][0].shape[0])
+    mask = _telemetry_token_mask(row, seq_len)
+    n_tok = int(np.count_nonzero(mask))
+    if n_tok <= 0:
+        return None
+
+    ef0_sum, et0_sum, n_l0 = 0.0, 0.0, 0
+    for L in core_list:
+        if L not in p0_map:
+            continue
+        _, ef0, et0 = p0_map[L][row_idx]
+        ef0_sum += float(np.sum(ef0[mask], dtype=np.float64))
+        et0_sum += float(np.sum(et0[mask], dtype=np.float64))
+        n_l0 += n_tok
+    if n_l0 == 0:
+        return None
+
+    raw: dict = {"p0": {"ef_sum": ef0_sum, "et_sum": et0_sum, "ltok": n_l0, "tok": n_tok}}
+    l_first, l_last = core_list[0], core_list[-1]
+    for p in sorted(k for k in pass_routes if k >= 1):
+        pmap = pass_routes[p]
+        prev_map = pass_routes.get(p - 1) if p >= 2 else None
+        jac_sum = top1_sum = ef_sum = et_sum = 0.0
+        jac_first_sum = jac_last_sum = 0.0
+        n_first = n_last = ltok = 0
+        jac_prev_sum, ltok_prev = 0.0, 0
+        for L in core_list:
+            if L not in pmap or L not in p0_map:
+                continue
+            idx0, _, _ = p0_map[L][row_idx]
+            idxp, efp, etp = pmap[L][row_idx]
+            i0_m, ip_m = idx0[mask], idxp[mask]
+            j_tok = top_k_jaccard(i0_m, ip_m)
+            js = float(np.sum(j_tok, dtype=np.float64))
+            jac_sum += js
+            top1_sum += float(np.count_nonzero(i0_m[:, 0] == ip_m[:, 0]))
+            ef_sum += float(np.sum(efp[mask], dtype=np.float64))
+            et_sum += float(np.sum(etp[mask], dtype=np.float64))
+            ltok += n_tok
+            if L == l_first:
+                jac_first_sum += js
+                n_first += n_tok
+            if L == l_last:
+                jac_last_sum += js
+                n_last += n_tok
+            if prev_map is not None and L in prev_map:
+                iprev_m = prev_map[L][row_idx][0][mask]
+                jac_prev_sum += float(np.sum(top_k_jaccard(iprev_m, ip_m), dtype=np.float64))
+                ltok_prev += n_tok
+        if ltok == 0:
+            continue
+        p_rec: dict = {
+            "jac_p0_sum": jac_sum,
+            "top1_p0_sum": top1_sum,
+            "ef_sum": ef_sum,
+            "et_sum": et_sum,
+            "ltok": ltok,
+            "jac_first_sum": jac_first_sum,
+            "n_first": n_first,
+            "jac_last_sum": jac_last_sum,
+            "n_last": n_last,
+            "jac_prev_sum": jac_prev_sum,
+            "ltok_prev": ltok_prev,
+        }
+        cos_p = (pass_cos or {}).get(p) or {}
+        for ck in ("cos_anchor_xp", "cos_s0_sp", "cos_sprev_sp"):
+            arr_list = cos_p.get(ck)
+            if arr_list is not None and row_idx < len(arr_list) and arr_list[row_idx] is not None:
+                p_rec[f"{ck}_sum"] = float(np.sum(arr_list[row_idx][mask], dtype=np.float64))
+                p_rec[f"{ck}_tok"] = n_tok
+        raw[f"p{p}"] = p_rec
+    return raw
+
+
+def summarize_router_telemetry(raw_list: list[dict]) -> dict | None:
+    """Aggregate per-row `router_telemetry_raw` dicts into token-weighted step/val router telemetry."""
+    valid = [r for r in raw_list if isinstance(r, dict) and "p0" in r]
+    if not valid:
+        return None
+    ltok0 = sum(int(r["p0"]["ltok"]) for r in valid)
+    if ltok0 <= 0:
+        return None
+    ef0 = sum(float(r["p0"]["ef_sum"]) for r in valid) / ltok0
+    et0 = sum(float(r["p0"]["et_sum"]) for r in valid) / ltok0
+    out: dict = {
+        "p0": {
+            "ent_full": round(ef0, 5),
+            "ent_top6": round(et0, 5),
+            "sup_tokens": sum(int(r["p0"]["tok"]) for r in valid),
+        }
+    }
+    p_keys = sorted({k for r in valid for k in r if k.startswith("p") and k != "p0"}, key=lambda s: int(s[1:]))
+    for pk in p_keys:
+        sub = [r[pk] for r in valid if pk in r and int(r[pk].get("ltok", 0)) > 0]
+        if not sub:
+            continue
+        lt = sum(int(x["ltok"]) for x in sub)
+        ef = sum(float(x["ef_sum"]) for x in sub) / lt
+        et = sum(float(x["et_sum"]) for x in sub) / lt
+        nf = sum(int(x["n_first"]) for x in sub)
+        nl = sum(int(x["n_last"]) for x in sub)
+        lp = sum(int(x["ltok_prev"]) for x in sub)
+        d: dict = {
+            "jaccard_p0": round(sum(float(x["jac_p0_sum"]) for x in sub) / lt, 5),
+            "jaccard_p0_first": round(sum(float(x["jac_first_sum"]) for x in sub) / nf, 5) if nf > 0 else None,
+            "jaccard_p0_last": round(sum(float(x["jac_last_sum"]) for x in sub) / nl, 5) if nl > 0 else None,
+            "top1_agree_p0": round(sum(float(x["top1_p0_sum"]) for x in sub) / lt, 5),
+            "ent_full": round(ef, 5),
+            "ent_full_delta_p0": round(ef - ef0, 5),
+            "ent_top6": round(et, 5),
+            "ent_top6_delta_p0": round(et - et0, 5),
+        }
+        if lp > 0:
+            d["jaccard_prev"] = round(sum(float(x["jac_prev_sum"]) for x in sub) / lp, 5)
+        for ck in ("cos_anchor_xp", "cos_s0_sp", "cos_sprev_sp"):
+            ct = sum(int(x.get(f"{ck}_tok", 0)) for x in sub)
+            if ct > 0:
+                d[ck] = round(sum(float(x.get(f"{ck}_sum", 0.0)) for x in sub) / ct, 5)
+        out[pk] = d
+    return out
 
 
 class StemHostCache:
@@ -913,18 +1173,18 @@ class StemHostCache:
         self._evict(protect=key)
         return True
 
-    def attach_s0(self, key, s0_h, s0_pre, sel_p0, p0_routes: dict | None = None) -> bool:
+    def attach_s0(self, key, s0_h, s0_pre, sel_p0, p0_routes: dict | None = None, p0_routes_ent=None) -> bool:
         rec = self._od.get(key)
         if rec is None:
             return False
         extra_new = {f"p0_route_{int(L)}": (mx.int16, np.asarray(arr, dtype=np.int16))
                      for L, arr in (p0_routes or {}).items()}
         add = (_host_nbytes(s0_h) + _host_nbytes(s0_pre) + _host_nbytes(sel_p0)
-               + sum(_host_nbytes(v) for v in extra_new.values()))
+               + sum(_host_nbytes(v) for v in extra_new.values()) + _host_nbytes(p0_routes_ent))
         cur = _stem_rec_bytes(rec)
         old_route_keys = [rk for rk in rec if rk.startswith("p0_route_")]
         old_add = (_host_nbytes(rec.get("s0_h")) + _host_nbytes(rec.get("s0_pre")) + _host_nbytes(rec.get("sel_p0"))
-                   + sum(_host_nbytes(rec.get(rk)) for rk in old_route_keys))
+                   + sum(_host_nbytes(rec.get(rk)) for rk in old_route_keys) + _host_nbytes(rec.get("p0_routes_ent")))
         if cur - old_add + add > self.budget_bytes:
             return False
         for rk in old_route_keys:
@@ -933,6 +1193,8 @@ class StemHostCache:
         rec["s0_pre"] = s0_pre
         rec["sel_p0"] = sel_p0
         rec.update(extra_new)
+        if p0_routes_ent is not None:
+            rec["p0_routes_ent"] = p0_routes_ent
         self._bytes += add - old_add
         self._od.move_to_end(key)
         self._evict(protect=key)
@@ -996,6 +1258,9 @@ class LoopModel(T.Model):
         # eval-only LoopCD-Hidden (loop_cd): forward-only chains (keep=False) at passes >= 2; omega 0 = the plain loop
         self.loop_cd_omega = 0.0
         self.loop_cd_ref = "prev"
+        # differentiable train-time LoopCD-Hidden (keep=True at passes >= 2 when > 0.0 and not control)
+        self.train_cd_omega = 0.0
+        self.train_cd_ref = "prev"
         self._stem_cache = StemHostCache(_stem_cache_gb_default())
 
     def set_stem_cache_gb(self, gb: float):
@@ -1068,7 +1333,8 @@ class LoopModel(T.Model):
             raise ValueError("passes > 1 needs set_loop(params)")
 
     # ---- stem host-RAM cache resolution
-    def _run_frozen_stack(self, layers, hs, pres, state, scale, *, capture_routes: dict | None = None):
+    def _run_frozen_stack(self, layers, hs, pres, state, scale, *, capture_routes: dict | None = None,
+                          capture_routes_ent: list | None = None):
         layer_list = list(layers)
         for idx_l, L in enumerate(layer_list):
             nxt_l = layer_list[idx_l + 1] if idx_l + 1 < len(layer_list) else None
@@ -1079,6 +1345,11 @@ class LoopModel(T.Model):
                 capture_routes[int(L)] = [
                     _sorted_route_i16(store["idx"][r], store["w"][r]) for r in range(len(hs))
                 ]
+            if capture_routes_ent is not None:
+                ents = store.get("router_ent")
+                for j in range(len(hs)):
+                    ef_j, et_j = ents[j]
+                    capture_routes_ent[j][L] = (np.asarray(store["idx"][j], dtype=np.uint16), ef_j, et_j)
         return hs, pres
 
     def _resolve_stem_batch(self, rows, scale, *, need_teacher=False, need_s0=True, include_p0_routes=False):
@@ -1126,10 +1397,13 @@ class LoopModel(T.Model):
                         "s0_pre": _host_to_mx(rec["s0_pre"]) if rec.get("s0_pre") is not None else None,
                         "sel_p0": _host_to_mx(rec["sel_p0"]) if rec.get("sel_p0") is not None else None,
                         "p0_routes": p0_r if (p0_r and len(p0_r) == len(self.core)) else None,
+                        "p0_routes_ent": rec["p0_routes_ent"][1] if rec.get("p0_routes_ent") is not None else None,
                         "teacher_h": _host_to_mx(rec["teacher_h"]) if rec.get("teacher_h") is not None else None,
                         "teacher_pre": _host_to_mx(rec["teacher_pre"]) if rec.get("teacher_pre") is not None else None,
                     }
-                if want_s0 and resolved[k]["s0_h"] is None and k not in seen_s0_miss:
+                if (want_s0
+                        and (resolved[k]["s0_h"] is None or resolved[k]["p0_routes_ent"] is None)
+                        and k not in seen_s0_miss):
                     seen_s0_miss.add(k)
                     s0_miss_keys.append(k)
                 if need_teacher:
@@ -1146,9 +1420,12 @@ class LoopModel(T.Model):
             hs, pres = self._run_frozen_stack(self.prelude, hs, pres, st, scale)
             anc_h, anc_p, sel0 = hs, pres, list(st["selected"])
             p0_cap = {} if want_s0 else None
+            p0_ent_cap = [dict() for _ in range(len(anc_h))] if want_s0 else None
             if want_s0:
                 st["selected"] = list(sel0)
-                s0_h, s0_p = self._run_frozen_stack(self.core, anc_h, anc_p, st, scale, capture_routes=p0_cap)
+                s0_h, s0_p = self._run_frozen_stack(
+                    self.core, anc_h, anc_p, st, scale, capture_routes=p0_cap, capture_routes_ent=p0_ent_cap
+                )
                 sel_p0 = list(st["selected"])
             else:
                 s0_h = s0_p = sel_p0 = None
@@ -1178,6 +1455,7 @@ class LoopModel(T.Model):
                     "s0_pre": s0_p[j] if s0_p is not None else None,
                     "sel_p0": sel_p0[j] if sel_p0 is not None else None,
                     "p0_routes": p0_row,
+                    "p0_routes_ent": p0_ent_cap[j] if p0_ent_cap is not None else None,
                     "teacher_h": th[j] if th is not None else None,
                     "teacher_pre": tp[j] if tp is not None else None,
                 }
@@ -1192,6 +1470,7 @@ class LoopModel(T.Model):
                     "s0_h": _mx_to_host(live["s0_h"]) if live["s0_h"] is not None else None,
                     "s0_pre": _mx_to_host(live["s0_pre"]) if live["s0_pre"] is not None else None,
                     "sel_p0": _mx_to_host(live["sel_p0"]) if live["sel_p0"] is not None else None,
+                    "p0_routes_ent": ("p0_routes_ent", live["p0_routes_ent"]) if live["p0_routes_ent"] is not None else None,
                     "teacher_h": _mx_to_host(live["teacher_h"]) if live["teacher_h"] is not None else None,
                     "teacher_pre": _mx_to_host(live["teacher_pre"]) if live["teacher_pre"] is not None else None,
                 }
@@ -1208,6 +1487,7 @@ class LoopModel(T.Model):
                 "selected": [resolved[k]["sel0"] for k in s0_miss_keys],
             }
             p0_lazy_cap = {}
+            p0_lazy_ent = [dict() for _ in range(len(s0_miss_keys))]
             s0_h, s0_p = self._run_frozen_stack(
                 self.core,
                 [resolved[k]["anchor_h"] for k in s0_miss_keys],
@@ -1215,6 +1495,7 @@ class LoopModel(T.Model):
                 st_s0,
                 scale,
                 capture_routes=p0_lazy_cap,
+                capture_routes_ent=p0_lazy_ent,
             )
             sel_p0_lazy = list(st_s0["selected"])
             mx.eval(*s0_h, *s0_p, *sel_p0_lazy)
@@ -1224,12 +1505,14 @@ class LoopModel(T.Model):
                 resolved[k]["s0_pre"] = s0_p[j]
                 resolved[k]["sel_p0"] = sel_p0_lazy[j]
                 resolved[k]["p0_routes"] = p0_row
+                resolved[k]["p0_routes_ent"] = p0_lazy_ent[j]
                 cache.attach_s0(
                     k,
                     _mx_to_host(s0_h[j]),
                     _mx_to_host(s0_p[j]),
                     _mx_to_host(sel_p0_lazy[j]),
                     p0_routes=p0_row,
+                    p0_routes_ent=("p0_routes_ent", p0_lazy_ent[j]),
                 )
 
         if teacher_miss_keys:
@@ -1257,6 +1540,7 @@ class LoopModel(T.Model):
             "index_keys": [resolved[k]["index_keys"] for k in keys],
             "candidates": [resolved[k]["candidates"] for k in keys],
             "selected": [resolved[k]["sel0"] for k in keys],
+            "p0_routes_ent": [resolved[k]["p0_routes_ent"] for k in keys] if want_s0 else None,
         }
         anchor = ([resolved[k]["anchor_h"] for k in keys], [resolved[k]["anchor_pre"] for k in keys])
         sel0_out = [resolved[k]["sel0"] for k in keys]
@@ -1290,6 +1574,9 @@ class LoopModel(T.Model):
         p0_routes = dict(p0_routes_precomputed) if p0_routes_precomputed else {}
         pass_routes, pass_weights = {}, {}
         track_routes = bool(keep and not self.control and self.passes >= 2)
+        track_telem = bool(keep and (not self.control) and self.passes >= 2 and len(self.core) > 0)
+        pass_routes_ent: dict = {}
+        pass_cos: dict = {}
         fc = bool(force_carry and keep and not self.control)
         cms = carry_masks if (keep and not self.control) else None
         ems = elide_masks if (keep and not self.control) else None
@@ -1310,18 +1597,33 @@ class LoopModel(T.Model):
                     pass_weights.setdefault(int(p), {})[int(L)] = [
                         np.asarray(store["w"][r], dtype=np.float32) for r in range(len(hs))
                     ]
+            if track_telem and role == "core":
+                ents = store.get("router_ent")
+                pass_routes_ent.setdefault(p, {})[L] = [
+                    (np.asarray(store["idx"][r], dtype=np.uint16), ents[r][0], ents[r][1])
+                    for r in range(len(hs))
+                ]
             if train:
                 visits.append((L, p, role, hs, pres, store, layer))
             return outs, nxt
 
         s_prev = sel_prev = None
-        cd_at = None if keep else loop_cd_pass(self.loop_cd_omega, self.loop_cd_ref, self.passes)
+        eff_cd_omega = float(getattr(self, "train_cd_omega", 0.0)) if keep else float(self.loop_cd_omega)
+        eff_cd_ref = getattr(self, "train_cd_ref", self.loop_cd_ref) if keep else self.loop_cd_ref
+        cd_at = None if self.control else loop_cd_pass(eff_cd_omega, eff_cd_ref, self.passes)
         cd_ref = None
+        h_pre_cd = None
         if stem_precomputed is not None:
             anchor, sel0, s0, sel_p0 = stem_precomputed
             hs, pres = s0
             state["selected"] = list(sel_p0)
             start_p = 1
+            if track_telem and state.get("p0_routes_ent") is not None:
+                p0_rows = state["p0_routes_ent"]
+                if all(x is not None for x in p0_rows):
+                    pass_routes_ent[0] = {
+                        L: [p0_rows[r][L] for r in range(len(p0_rows))] for L in self.core if L in p0_rows[0]
+                    }
             if cd_at == 0:
                 cd_ref = hs
         elif anchor_precomputed is not None:
@@ -1339,6 +1641,7 @@ class LoopModel(T.Model):
             sel0 = list(state["selected"])  # the selection the core's first layer read on pass 0
             s0 = sel_p0 = None
             start_p = 0
+        prev_core_hs = s0[0] if (track_telem and s0 is not None) else None
         for p in range(start_p, self.passes):
             if p:
                 q = self._q(p)
@@ -1349,6 +1652,10 @@ class LoopModel(T.Model):
                                     carry_mask=None if cms is None else cms[r],
                                     elide_mask=None if ems is None else ems[r])
                       for r in range(len(hs))]
+                if track_telem:
+                    pass_cos.setdefault(p, {})["cos_anchor_xp"] = [
+                        _per_token_stream_cosine(anchor[0][r], hs[r]) for r in range(len(hs))
+                    ]
                 pres = anchor[1]
                 state["selected"] = list(sel0)
             for idx_c, L in enumerate(self.core):
@@ -1362,12 +1669,23 @@ class LoopModel(T.Model):
                 hs, pres = run(L, p, "core", hs, pres)
             if p == 0:
                 s0, sel_p0 = (hs, pres), list(state["selected"])
+                if track_telem:
+                    prev_core_hs = hs
+            elif track_telem:
+                pc = pass_cos.setdefault(p, {})
+                if s0 is not None:
+                    pc["cos_s0_sp"] = [_per_token_stream_cosine(s0[0][r], hs[r]) for r in range(len(hs))]
+                if p >= 2 and prev_core_hs is not None:
+                    pc["cos_sprev_sp"] = [_per_token_stream_cosine(prev_core_hs[r], hs[r]) for r in range(len(hs))]
+                prev_core_hs = hs
             if keep and self.passes >= 3 and p == self.passes - 2:
                 s_prev, sel_prev = (hs, pres), list(state["selected"])
             if p == cd_at:
                 cd_ref = hs
         if cd_ref is not None:  # the coda reads the extrapolated streams; its collapse weights stay the last pass's
-            hs = [loop_cd(h, r, self.loop_cd_omega) for h, r in zip(hs, cd_ref)]
+            if keep:
+                h_pre_cd = hs
+            hs = [loop_cd(h, r, eff_cd_omega) for h, r in zip(hs, cd_ref)]
         for idx_l, L in enumerate(self.coda):
             nxt_l = self.coda[idx_l + 1] if idx_l + 1 < len(self.coda) else None
             cpu_fastpath.maybe_prefetch_qmm_layer(self.weights, nxt_l)
@@ -1375,7 +1693,13 @@ class LoopModel(T.Model):
         return hs, pres, {"visits": visits, "anchor": anchor, "m_prev": m_prev, "s0": s0, "sel_p0": sel_p0,
                           "s_prev": s_prev, "sel_prev": sel_prev, "sel0": sel0, "passes": self.passes,
                           "force_carry": fc, "carry_masks": cms, "elide_masks": ems,
-                          "p0_routes": p0_routes, "pass_routes": pass_routes, "pass_weights": pass_weights}
+                          "cd_at": (cd_at if (keep and cd_ref is not None) else None),
+                          "cd_ref": (cd_ref if keep else None),
+                          "h_pre_cd": h_pre_cd,
+                          "cd_omega": (eff_cd_omega if (keep and cd_ref is not None) else 0.0),
+                          "p0_routes": p0_routes, "pass_routes": pass_routes, "pass_weights": pass_weights,
+                          "pass_routes_ent": pass_routes_ent if track_telem else None,
+                          "pass_cos": pass_cos if track_telem else None}
 
     def teacher_states(self, ctx, lora, scale, state):
         """(h, pre) per row of the ONE-pass chain continued from s_0 through the coda: in stem mode the coda carries no
@@ -1451,10 +1775,26 @@ class LoopModel(T.Model):
             if self._trainable("coda", 0):
                 for _ in self.coda:
                     d_out, d_pre = back("coda", 0, d_out, d_pre)
+            cd_ref_grad = None
+            cd_at = ctx.get("cd_at")
+            if ctx.get("cd_ref") is not None and ctx.get("h_pre_cd") is not None and float(ctx.get("cd_omega", 0.0)) != 0.0:
+                h_pre_cd = ctx.pop("h_pre_cd")
+                cd_ref = ctx.pop("cd_ref")
+                w_cd = float(ctx["cd_omega"])
+                new_dout, ref_grads = [], []
+                for r in range(n):
+                    df, dr = loop_cd_vjp(h_pre_cd[r], cd_ref[r], w_cd, d_out[r])
+                    new_dout.append(df)
+                    ref_grads.append(dr)
+                d_out = new_dout
+                cd_ref_grad = ref_grads
             da_h, da_pre = [None] * n, [None] * n
             for p in reversed(range(passes)):
                 if stem and p == 0 and not self.control:
                     break
+                if cd_ref_grad is not None and cd_at == p:
+                    d_out = [d_out[r] + cd_ref_grad[r] for r in range(n)]
+                    cd_ref_grad = None
                 for _ in self.core:
                     d_out, d_pre = back("core", p, d_out, d_pre)
                 if not stem:
@@ -1573,8 +1913,12 @@ class LoopModel(T.Model):
         comp = self._comp_for(lora, scale)
         max_d = max(depths) if depths else 0
         want_rcap = router_capture is not None and max_d >= 2
+        telem_sink = getattr(self, "_val_router_telemetry_raw", None)
+        want_telem = isinstance(telem_sink, list) and max_d >= 2 and len(self.core) > 0
+        pass_routes_ent: dict = {}
+        pass_cos: dict = {}
 
-        def run_stack(layers, hs_in, pres_in, lora_map, *, route_dst=None, weight_dst=None, sort_by_w=False):
+        def run_stack(layers, hs_in, pres_in, lora_map, *, route_dst=None, weight_dst=None, sort_by_w=False, rec_pass=None):
             h_cur, p_cur = hs_in, pres_in
             layer_list = list(layers)
             for idx_l, L in enumerate(layer_list):
@@ -1591,6 +1935,12 @@ class LoopModel(T.Model):
                         route_dst[int(L)] = [np.asarray(store["idx"][r], dtype=np.int16) for r in range(len(h_cur))]
                 if weight_dst is not None:
                     weight_dst[int(L)] = [np.asarray(store["w"][r], dtype=np.float32) for r in range(len(h_cur))]
+                if rec_pass is not None:
+                    ents = store.get("router_ent")
+                    rec_pass[L] = [
+                        (np.asarray(store["idx"][r], dtype=np.uint16), ents[r][0], ents[r][1])
+                        for r in range(len(h_cur))
+                    ]
             return h_cur, p_cur
 
         def run_coda(hs_in, pres_in, sel_in, adapted):
@@ -1618,12 +1968,22 @@ class LoopModel(T.Model):
             if s0 is None:
                 state["selected"] = list(sel0)
                 p0_dst = {} if want_rcap else None
-                hs, pres = run_stack(self.core, anchor[0], anchor[1], {}, route_dst=p0_dst, sort_by_w=True)
+                p0_rec = pass_routes_ent.setdefault(0, {}) if want_telem else None
+                hs, pres = run_stack(
+                    self.core, anchor[0], anchor[1], {}, route_dst=p0_dst, sort_by_w=True, rec_pass=p0_rec
+                )
                 s0 = (hs, pres)
                 sel_p0 = list(state["selected"])
                 p0_routes = p0_dst
             else:
                 hs, pres = s0
+                if want_telem and state.get("p0_routes_ent") is not None:
+                    p0_rows = state["p0_routes_ent"]
+                    if all(x is not None for x in p0_rows):
+                        pass_routes_ent[0] = {
+                            L: [p0_rows[r][L] for r in range(len(p0_rows))] for L in self.core if L in p0_rows[0]
+                        }
+            prev_core_hs = s0[0] if want_telem else None
             if 1 in depths:
                 out[1] = t_pair if t_pair is not None else run_coda(hs, pres, sel_p0, adapted=False)
             pass_routes, pass_weights = {}, {}
@@ -1633,14 +1993,27 @@ class LoopModel(T.Model):
                 e = self.loop["entry"][q]
                 hs = [entry_forward(anchor[0][r], hs[r], e, zero=self._zero[q], delta_rms_match=drm)
                       for r in range(len(hs))]
+                if want_telem:
+                    pass_cos.setdefault(p, {})["cos_anchor_xp"] = [
+                        _per_token_stream_cosine(anchor[0][r], hs[r]) for r in range(len(hs))
+                    ]
                 pres = anchor[1]
                 state["selected"] = list(sel0)
                 pr_p = {} if want_rcap else None
                 pw_p = {} if want_rcap else None
-                hs, pres = run_stack(self.core, hs, pres, self.loop["core_lora"], route_dst=pr_p, weight_dst=pw_p)
+                pp_rec = pass_routes_ent.setdefault(p, {}) if want_telem else None
+                hs, pres = run_stack(
+                    self.core, hs, pres, self.loop["core_lora"], route_dst=pr_p, weight_dst=pw_p, rec_pass=pp_rec
+                )
                 if want_rcap:
                     pass_routes[int(p)] = pr_p
                     pass_weights[int(p)] = pw_p
+                if want_telem:
+                    pc = pass_cos.setdefault(p, {})
+                    pc["cos_s0_sp"] = [_per_token_stream_cosine(s0[0][r], hs[r]) for r in range(len(hs))]
+                    if p >= 2 and prev_core_hs is not None:
+                        pc["cos_sprev_sp"] = [_per_token_stream_cosine(prev_core_hs[r], hs[r]) for r in range(len(hs))]
+                    prev_core_hs = hs
                 sel_p = list(state["selected"])
                 if (p + 1) in depths:
                     out[p + 1] = run_coda(hs, pres, sel_p, adapted=True)
@@ -1648,6 +2021,11 @@ class LoopModel(T.Model):
                 router_capture["p0_routes"] = p0_routes
                 router_capture["pass_routes"] = pass_routes
                 router_capture["pass_weights"] = pass_weights
+            if want_telem and 0 in pass_routes_ent:
+                for r_idx in range(len(rows)):
+                    tr_raw = build_row_router_telemetry(self.core, pass_routes_ent, pass_cos, rows[r_idx], r_idx)
+                    if tr_raw is not None:
+                        telem_sink.append(tr_raw)
 
         if include_control_t1:
             state["selected"] = list(sel0)
@@ -1751,7 +2129,11 @@ class LoopModel(T.Model):
         p0_routes_ctx = ctx.pop("p0_routes", None) or {}
         pass_routes_ctx = ctx.pop("pass_routes", None) or {}
         pass_weights_ctx = ctx.pop("pass_weights", None) or {}
-        for _k in ("s0", "sel_p0", "s_prev", "sel_prev"):
+        row_telem = [
+            build_row_router_telemetry(self.core, ctx.get("pass_routes_ent"), ctx.get("pass_cos"), rows[i], i)
+            for i in range(len(rows))
+        ] if ctx.get("pass_routes_ent") else [None] * len(rows)
+        for _k in ("s0", "sel_p0", "s_prev", "sel_prev", "pass_routes_ent", "pass_cos"):
             ctx.pop(_k, None)
         mx.clear_cache()
         flips0 = block.STATS["route_flips_recompute"]
@@ -1778,7 +2160,8 @@ class LoopModel(T.Model):
                     collect_router_traces.append((p0_i, pr_i, pw_i, rmask_i))
             infos[i].update(route_flips_recompute=flips, loop_grads=self._loop_grads_np(lg[i]) if self.loop else {},
                             route_idx={L: np.array(v[i]).astype(np.int16) for L, v in routes.items()},
-                            router_drift=r_drift_i)
+                            router_drift=r_drift_i,
+                            router_telemetry_raw=row_telem[i])
             out.append((per[i], infos[i]))
         return out
 
@@ -1794,6 +2177,24 @@ class LoopModel(T.Model):
 
     def row_grads(self, row, lora, scale, token_scale_fn):
         return self.rows_grads([row], lora, scale, [token_scale_fn])[0]
+
+    def probe_router_telemetry(self, rows, lora=None, scale=2.0, *, max_passes=None) -> dict | None:
+        """Forward-only per-pass MoE top-6 Jaccard overlap, router entropy, and angular cosine summary over `rows`."""
+        if not rows or self.control or not self.stem:
+            return None
+        d_max = int(self.spec.passes if max_passes is None else max_passes)
+        if d_max < 2:
+            return None
+        none = {L: {} for L in self.layers} if lora is None else lora
+        keep_omega = self.loop_cd_omega
+        self.loop_cd_omega = 0.0
+        self._val_router_telemetry_raw = []
+        try:
+            self.final_states_multi(rows, none, scale, [d_max])
+            return summarize_router_telemetry(self._val_router_telemetry_raw)
+        finally:
+            self._val_router_telemetry_raw = None
+            self.loop_cd_omega = keep_omega
 
     def routing(self, row, lora, scale):
         raise NotImplementedError("the routing dump is not loop-aware")

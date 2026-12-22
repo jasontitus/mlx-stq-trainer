@@ -15,6 +15,24 @@ This file tracks cross-repository fixes, optimizations, evaluation harness updat
 
 ---
 
+## [2026-12-22] `Looped-DeepSeek-V4.1-Flash-1214`: Differentiable Train-Time `LoopCD`, Dedicated `entry_b` Group, Router/Angular Telemetry & `vllm_loop_next`
+
+### 1. Training Upgrades (`src/exl3_mlx/loop.py`, `loop_sft.py`, `block.py`, `tools/loop_sft_train.py`)
+- **Differentiable Train-Time `LoopCD-Hidden` (`loop_cd_vjp`, `--train-cd-omega`, `--train-cd-prob`, `--train-cd-ref`):**
+  - Added token-chunked exact VJP `LP.loop_cd_vjp` through RMS-matched `LoopCD-Hidden` extrapolation before the coda (`L36–39`) on `T >= 2` supervised micro-batches (`0` extra RNG draws when `--train-cd-omega 0`), routing exact cotangents to both `s_{T-1}` and reference pass `s_{\text{ref}}` so coda LoRAs and recurrent passes co-adapt directly under contrast extrapolation (`tests/test_train_loopcd_and_entry_b.py`).
+- **Dedicated `"entry_b"` Clip & AdamW Parameter Group (`--b-lr-mult`):**
+  - Separating `loop.entry.p*.b` into its own gradient-clipping and AdamW group (`param_group_of(k, b_lr_mult)`, `grad_norm_entry_b`, e.g. `--b-lr-mult 40.0`) prevents large `entry.a` norm spikes in `entry_proj` from clipping `entry.b` updates to near-zero during channel opening.
+- **Per-Pass MoE Top-6 Jaccard, Full-256 / Top-6 Router Entropy & mHC Angular Cosine Telemetry (`tests/test_router_telemetry.py`):**
+  - Detached per-token 256-expert and top-6 router entropies (`router_ent` in `block.Layer.forward`), `LP.top_k_jaccard`, mHC stream angular cosines (`cos_anchor_xp`, `cos_s0_sp`, `cos_sprev_sp`), `LoopModel.probe_router_telemetry`, `StemHostCache` `p0_routes_ent` bit-exact caching, and `save_halt_head_safetensors` (`5,125`-param BF16 `L35` halting head export).
+
+### 2. `vllm_loop_next` Hopper/Blackwell (`SM90`/`SM100`) & `SM121` Runtime ([`vllm_loop_next/`](vllm_loop_next/))
+- Published **[`sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214`](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214)** (`7-site r=24` `wo_a`-free `L24–35` core + `L36–39` coda + `L35` `halt_head.safetensors`) alongside [`vllm_loop_next/`](vllm_loop_next/README.md):
+  - **`<think>`-only Phase-Gating (`DSV41_LOOP_PHASE_GATE=1`)** with `528`-byte paged SWA KV slot mirroring and **Hopper/Blackwell + `SM121` `DualDepthCudaGraphDispatcher`** (`FAST_T1` CUDA graph replay outside `<think>`).
+  - **Algebraic `WO-A -> WO-B` LoRA folding (`DSV41_LOOP_WO_B_FOLD=1`)** eliminating `~208–234` MXFP8 dequant/recast kernel launches per `T=3` step.
+  - **`L35` Halting Head (`DSV41_LOOP_HALT_TAU=0.50`)** & **zero-reboot per-request dynamic depth (`DSV41_LOOP_DYNAMIC_DEPTH=1`)** via `vllm_xargs`.
+
+---
+
 ## [2026-12-19] Recurrent MoE Router-Drift Telemetry, Adversarial X-Ray Canary Gate & `1214` `T=1` X-Ray Adapter Benchmarks
 
 ### 1. Training Diagnostics & Benchmark Integrity Guardrails *(Bit-Exact — Zero Weight or `--resume` Drift)*

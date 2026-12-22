@@ -1,6 +1,6 @@
 # EXL3 / STQ / MXFP4 Recurrent Trainer & `vLLM` Loop Plugin for DeepSeek-V4.1
 
-Recurrent-depth (`Looped DeepSeek-V4.1-Flash-1017`) trainer, `vLLM` serving plugin ([`vllm_loop/`](vllm_loop/)), and Apple Silicon / CUDA streaming MoE QLoRA engine.
+Recurrent-depth (`Looped DeepSeek-V4.1-Flash-1214` & `1017`) trainer, `vLLM` serving plugins ([`vllm_loop_next/`](vllm_loop_next/) & [`vllm_loop/`](vllm_loop/)), and Apple Silicon / CUDA streaming MoE QLoRA engine.
 
 ### Credits & Upstream Inspiration
 - **Training Engine Lineage:** Evolved from **[`UnstableLlama/exl3-qlora`](https://github.com/UnstableLlama/exl3-qlora)** (commit `068f586c`), originally built on **Turboderp's [`ExLlamaV3`](https://github.com/turboderp-org/exllamav3)** trellis quantization codebooks and Hadamard QLoRA math (`EXL3LoRAHadFunction`), and extended here to Apple Silicon MLX (`exl3_mlx`), `sushi` `STQ` packs, and fused `4-bit` CUDA `mx.gather_qmm` `MXFP4` boundary-20 recurrent depth training ([`docs/CUDA_MXFP4_TRAINING_ACCELERATION.md`](docs/CUDA_MXFP4_TRAINING_ACCELERATION.md)).
@@ -10,6 +10,20 @@ Recurrent-depth (`Looped DeepSeek-V4.1-Flash-1017`) trainer, `vLLM` serving plug
   - **Hugging Face Adapter Weights (`R5-A@300`, `R5-A@250`, `R4-B'@200`):** **[`sliderforthewin/Looped-DeepSeek-V4.1-Flash`](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash)**.
   - **Turnkey Mac & CUDA One-Liners + Eval Kit:** **[`jasontitus/dsv41-loop-eval`](https://github.com/jasontitus/dsv41-loop-eval)**.
   - **Trace Generation, Verification & Decontamination Pipeline (`R5-A`):** **[`docs/TRACE_GENERATION_AND_VERIFICATION.md`](docs/TRACE_GENERATION_AND_VERIFICATION.md)**.
+
+---
+
+## `Looped-DeepSeek-V4.1-Flash-1214` (`T=2/3` + Train-Time `LoopCD` + `vllm_loop_next`)
+
+Native `DeepSeek-V4.1-Flash-1214` recurrent-depth adapter (`L24–35` core + `L36–39` coda, `7-site r=24` dropping `wo_a`, plus a `5,125`-parameter BF16 `L35` Per-Token Adaptive Halting Head `halt_head.safetensors`) and upgraded `vLLM` runtime:
+
+- **Hugging Face Adapter Repo:** **[`sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214`](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214)**
+- **Trainer Additions (`loop.py`, `loop_sft.py`, `block.py`, `tools/loop_sft_train.py`):**
+  - **Differentiable Train-Time `LoopCD-Hidden` (`LP.loop_cd_vjp`):** `--train-cd-omega` / `--train-cd-prob` / `--train-cd-ref` backpropagates exact token-chunked cotangents through RMS-matched contrast extrapolation on `T >= 2` supervised steps.
+  - **Dedicated `"entry_b"` Clip & AdamW Parameter Group (`--b-lr-mult`):** Isolates `loop.entry.p*.b` (e.g. `--b-lr-mult 40.0`) from `entry.a` gradient-norm spikes so `entry.b` never starves during gate opening.
+  - **MoE Top-6 Router Jaccard, Full-256/Top-6 Entropy & Angular Cosine Telemetry:** Detached per-pass `top_k_jaccard`, full/top-6 router entropies, and mHC stream cosines (`cos_anchor_xp`, `cos_s0_sp`, `cos_sprev_sp`) with bit-exact `StemHostCache` support (`LoopModel.probe_router_telemetry`).
+- **Hopper/Blackwell (`SM90`/`SM100`) & `SM121` Serving Runtime ([`vllm_loop_next/`](vllm_loop_next/README.md)):**
+  - Zero-retrain **`<think>`-only Phase-Gating (`DSV41_LOOP_PHASE_GATE=1`)** with `528`-byte paged SWA KV mirroring and **`DualDepthCudaGraphDispatcher`** (`FAST_T1` CUDA graph replay outside `<think>` on H200/B200/GB10), **`wo_a`-free algebraic `WO-A -> WO-B` folding (`DSV41_LOOP_WO_B_FOLD=1`)**, **`L35` Halting Head (`DSV41_LOOP_HALT_TAU=0.50`)**, and zero-reboot **per-request dynamic depth (`DSV41_LOOP_DYNAMIC_DEPTH=1`)** via `vllm_xargs`.
 
 ---
 

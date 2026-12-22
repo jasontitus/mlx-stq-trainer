@@ -60,6 +60,7 @@ class SFTConfig:
     lr: float = 1e-4
     gate_lr_mult: float = 20.0  # entry gs gate trains at lr * gate_lr_mult
     gm_lr_mult: float = 1.0  # entry gm gate trains at lr * gm_lr_mult
+    b_lr_mult: float = 1.0  # > 1.0 separates entry.p*.b into its own clip/AdamW group at lr * b_lr_mult
     lora_lr: float = 3e-5
     wd: float = 0.01
     warmup_frac: float = 0.05
@@ -99,6 +100,9 @@ class SFTConfig:
     router_warn_jaccard: float = 0.25  # warn when recurrent pass mean Jaccard vs pass-0 drops below threshold
     router_warn_load_entropy: float = 0.35  # warn when cross-token marginal expert-load normalized entropy collapses
     router_warn_weight_entropy: float = 0.20  # warn when within-token combine-weight normalized entropy collapses
+    train_cd_omega: float = 0.0  # > 0.0 enables differentiable LoopCD-Hidden during training on T >= 2 sup steps
+    train_cd_prob: float = 1.0  # probability per T >= 2 sup micro-batch of applying train_cd_omega
+    train_cd_ref: str = "prev"  # "prev" or "first" reference pass for train-time LoopCD-Hidden
 
 
 def pass_groups(picks, rows_per_pass, pass_tokens=0, *, bfd=False):
@@ -133,12 +137,15 @@ def sample_depth(rng, max_train_passes, t2_prob):
     return 2 if r < p2 else (3 if r < p3 else rng.randint(4, max_train_passes))
 
 
-def param_group_of(k: str) -> str:
-    """Independent clip/LR groups: 'gate_gs' (.gs), 'gate_gm' (.gm), 'entry_proj' (a, b), 'lora' (core/coda)."""
+def param_group_of(k: str, b_lr_mult: float = 1.0) -> str:
+    """Independent clip/LR groups: 'gate_gs' (.gs), 'gate_gm' (.gm), 'entry_proj' (a, b) or ('entry_proj', 'entry_b')
+    when b_lr_mult != 1.0, and 'lora' (core/coda)."""
     if k.startswith("loop.entry.") and k.endswith(".gs"):
         return "gate_gs"
     if k.startswith("loop.entry.") and k.endswith(".gm"):
         return "gate_gm"
+    if b_lr_mult != 1.0 and k.startswith("loop.entry.") and k.endswith(".b"):
+        return "entry_b"
     if k.startswith("loop.entry."):
         return "entry_proj"
     return "lora"
@@ -157,13 +164,16 @@ def _entry_pass_of(k: str) -> int | None:
 def lr_groups(cfg, entry_mult, lora_mult=None):
     if lora_mult is None:
         lora_mult = entry_mult
+    b_mult = float(getattr(cfg, "b_lr_mult", 1.0))
 
     def lr_of(k):
-        grp = param_group_of(k)
+        grp = param_group_of(k, b_mult)
         if grp == "gate_gs":
             return cfg.lr * cfg.gate_lr_mult * entry_mult
         if grp == "gate_gm":
             return cfg.lr * cfg.gm_lr_mult * entry_mult
+        if grp == "entry_b":
+            return cfg.lr * b_mult * entry_mult
         if grp == "entry_proj":
             return cfg.lr * entry_mult
         return cfg.lora_lr * lora_mult
@@ -630,11 +640,17 @@ class LoopSFT:
         ane_on = self._ane_teacher.begin_step(self.step, cfg, m)
         lora_frozen = bool(cfg.freeze_lora_steps > 0 and self.step < cfg.freeze_lora_steps and not cfg.control)
         drop_rng = random.Random(cfg.seed * 2_000_033 + self.step + 0x9E3779B9)
-        acc, metrics, depths, carries, elides, r_traces = None, [], [], [], [], []
+        acc, metrics, depths, carries, elides, train_cds, r_traces, r_telems = None, [], [], [], [], [], [], []
         for rows, depth in self.plan(self.step):
             m.passes = depth
             depths.append(depth)
             has_sup = any(r.get("kind", "sup") == "sup" for r in rows)
+            do_train_cd = bool((not cfg.control) and depth >= 2 and has_sup
+                               and cfg.train_cd_omega > 0.0
+                               and (cfg.train_cd_prob >= 1.0 or drop_rng.random() < cfg.train_cd_prob))
+            train_cds.append(do_train_cd)
+            m.train_cd_omega = float(cfg.train_cd_omega) if do_train_cd else 0.0
+            m.train_cd_ref = str(cfg.train_cd_ref)
             do_drop = bool((not lora_frozen) and (not cfg.control) and depth >= 2 and has_sup
                            and cfg.anchor_dropout > 0.0 and drop_rng.random() < cfg.anchor_dropout)
             do_elide = bool((not lora_frozen) and (not cfg.control) and depth >= 3 and has_sup
@@ -680,14 +696,19 @@ class LoopSFT:
                 else None
             )
             extra_kw = {"on_teacher_ready": t_hook} if t_hook is not None else {}
-            res = m.rows_grads_fn(rows, self.none, cfg.scale, self._head(rows, metrics, elide_masks=ems),
-                                  teacher=want_t,
-                                  force_carry=fc, carry_masks=cms, elide_masks=ems, prev_pass=need_prev,
-                                  collect_router_traces=r_traces,
-                                  **extra_kw)
+            try:
+                res = m.rows_grads_fn(rows, self.none, cfg.scale, self._head(rows, metrics, elide_masks=ems),
+                                      teacher=want_t,
+                                      force_carry=fc, carry_masks=cms, elide_masks=ems, prev_pass=need_prev,
+                                      collect_router_traces=r_traces,
+                                      **extra_kw)
+            finally:
+                m.train_cd_omega = 0.0
             for _, info in res:
                 if info["route_flips_recompute"]:
                     raise RuntimeError("router replay mismatch on recompute")
+                if info.get("router_telemetry_raw") is not None:
+                    r_telems.append(info["router_telemetry_raw"])
                 g = info["loop_grads"]
                 acc = g if acc is None else {k: (acc[k] + g[k]).astype(np.float32) for k in acc}
         entry_mult = LP.cosine_lr(self.step, cfg.steps, cfg.warmup_frac, cfg.min_lr_ratio)
@@ -723,14 +744,16 @@ class LoopSFT:
                     if LP.is_gate_key(k) else v)
                 for k, v in acc.items()
             }
-        sq = {"gate_gs": 0.0, "gate_gm": 0.0, "entry_proj": 0.0, "lora": 0.0}
+        b_mult = float(getattr(cfg, "b_lr_mult", 1.0))
+        grp_fn = lambda k: param_group_of(k, b_mult)  # noqa: E731
+        sq = {"gate_gs": 0.0, "gate_gm": 0.0, "entry_proj": 0.0, "entry_b": 0.0, "lora": 0.0}
         for k, v in acc.items():
             if frozen_of(k):
                 continue
-            grp = param_group_of(k)
+            grp = grp_fn(k)
             sq[grp] += float(np.sum((v / cfg.rows_per_step) ** 2))
         new, self.opt, st = LP.clip_and_adam_groups(
-            params, acc, cfg.rows_per_step, self.opt, lr_of=lr_of, group_of=param_group_of, wd_of=wd_of,
+            params, acc, cfg.rows_per_step, self.opt, lr_of=lr_of, group_of=grp_fn, wd_of=wd_of,
             frozen_of=frozen_of, step_of=step_of, clip=cfg.clip,
         )
         if cfg.tie_stream_gates:
@@ -745,7 +768,7 @@ class LoopSFT:
         self.step += 1
         sup = [x for x in metrics if x["kind"] == "sup"]
         rec = {"event": "step", "step": self.step, "depths": depths, "force_carry": any(carries),
-               "cot_elide": any(elides),
+               "cot_elide": any(elides), "train_cd": any(train_cds),
                "lora_frozen": lora_frozen, "lr_mult": entry_mult, "lora_lr_mult": lora_mult,
                "ce": float(np.mean([x["ce"] for x in sup])) if sup else None,
                "prog": float(np.mean([x.get("prog", 0.0) for x in sup])) if sup else 0.0,
@@ -755,8 +778,9 @@ class LoopSFT:
                "grad_norm_gate_gs": math.sqrt(sq["gate_gs"]),
                "grad_norm_gate_gm": math.sqrt(sq["gate_gm"]),
                "grad_norm_gate_scalar": math.sqrt(sq["gate_gs"] + sq["gate_gm"]),
-               "grad_norm_entry_proj": math.sqrt(sq["entry_proj"]),
-               "grad_norm_entry": math.sqrt(sq["gate_gs"] + sq["gate_gm"] + sq["entry_proj"]),
+               "grad_norm_entry_proj": math.sqrt(sq["entry_proj"] + sq["entry_b"]),
+               "grad_norm_entry_b": math.sqrt(sq["entry_b"]),
+               "grad_norm_entry": math.sqrt(sq["gate_gs"] + sq["gate_gm"] + sq["entry_proj"] + sq["entry_b"]),
                "grad_norm_lora": math.sqrt(sq["lora"]),
                "clip_scales": st.get("group_clip_scales"),
                "t_step_s": time.perf_counter() - t0,
@@ -781,6 +805,9 @@ class LoopSFT:
                 )
                 if r_warns:
                     rec["router_warnings"] = r_warns
+        rt_summary = LP.summarize_router_telemetry(r_telems)
+        if rt_summary is not None:
+            rec["router_telemetry"] = rt_summary
         return rec
 
     # ---- checkpoints
@@ -924,29 +951,34 @@ def val_nll_multi(model, rows, depths, scale=2.0, batch=2, *, batch_tokens=0,
     vals = {k: [] for k in keys}
     want_router = router_out is not None and any(d >= 2 for d in depths)
     val_traces = []
-    for grp in pass_groups(rows, batch, batch_tokens, bfd=pack_bfd):
-        rcap = {} if want_router else None
-        res = model.logprobs_multi(grp, none, scale, depths,
-                                   include_control_t1=include_control_t1,
-                                   include_anchor_t2=include_anchor_t2,
-                                   router_capture=rcap)
-        if want_router and rcap and rcap.get("p0_routes") and rcap.get("pass_routes"):
-            p0_b, pr_b, pw_b = rcap["p0_routes"], rcap["pass_routes"], rcap.get("pass_weights") or {}
-            for i_r, r_row in enumerate(grp):
-                p0_i = {L: v[i_r] for L, v in p0_b.items()}
-                pr_i = {p: {L: lv[i_r] for L, lv in pmap.items()} for p, pmap in pr_b.items()}
-                pw_i = {p: {L: lv[i_r] for L, lv in pmap.items()} for p, pmap in pw_b.items()}
-                val_traces.append((p0_i, pr_i, pw_i, supervised_router_mask(r_row)))
-        for k in keys:
-            for r, lp in zip(grp, res[k]):
-                lp = np.asarray(lp, np.float64)
-                ls = int(r["loss_start"])
-                if r.get("loss_mask") is not None:
-                    sel = np.asarray(r["loss_mask"][ls:], bool)
-                    lp = lp[sel]
-                if lp.size == 0:
-                    continue
-                vals[k].append(float(-np.mean(lp)))
+    model._val_router_telemetry_raw = []
+    try:
+        for grp in pass_groups(rows, batch, batch_tokens, bfd=pack_bfd):
+            rcap = {} if want_router else None
+            res = model.logprobs_multi(grp, none, scale, depths,
+                                       include_control_t1=include_control_t1,
+                                       include_anchor_t2=include_anchor_t2,
+                                       router_capture=rcap)
+            if want_router and rcap and rcap.get("p0_routes") and rcap.get("pass_routes"):
+                p0_b, pr_b, pw_b = rcap["p0_routes"], rcap["pass_routes"], rcap.get("pass_weights") or {}
+                for i_r, r_row in enumerate(grp):
+                    p0_i = {L: v[i_r] for L, v in p0_b.items()}
+                    pr_i = {p: {L: lv[i_r] for L, lv in pmap.items()} for p, pmap in pr_b.items()}
+                    pw_i = {p: {L: lv[i_r] for L, lv in pmap.items()} for p, pmap in pw_b.items()}
+                    val_traces.append((p0_i, pr_i, pw_i, supervised_router_mask(r_row)))
+            for k in keys:
+                for r, lp in zip(grp, res[k]):
+                    lp = np.asarray(lp, np.float64)
+                    ls = int(r["loss_start"])
+                    if r.get("loss_mask") is not None:
+                        sel = np.asarray(r["loss_mask"][ls:], bool)
+                        lp = lp[sel]
+                    if lp.size == 0:
+                        continue
+                    vals[k].append(float(-np.mean(lp)))
+        model._last_val_router_telemetry = LP.summarize_router_telemetry(model._val_router_telemetry_raw)
+    finally:
+        model._val_router_telemetry_raw = None
     if want_router and val_traces:
         n_exp = int(model.cfg.get("n_routed_experts", model.cfg.get("num_experts", 256)))
         router_out.clear()

@@ -414,7 +414,7 @@ class Layer:
         Returns (h_outs, ffn_pres, store)."""
         W, n = self.W, len(hs)
         lora, _ = as_lora(lora)
-        xfs, mids, idxs, wts, sels, attn_keep = [], [], [], [], [], []
+        xfs, mids, idxs, wts, sels, attn_keep, ents = [], [], [], [], [], [], []
         for r in range(n):
             t0 = time.perf_counter()
             q, window, attn_pre, post, comb, x, qr = A1(W, hs[r], pres[r], lora, self.scale)
@@ -433,11 +433,20 @@ class Layer:
             del q, window
             h_mid = A2(W, core_out, hs[r], post, comb, lora, self.scale)
             xf, ffn_pre, post2, comb2 = F1(W, h_mid, attn_pre)
-            idx = W.gate.select(W.gate.scores(xf)) if taped_idx is None else taped_idx[r]
+            sc = W.gate.scores(xf)
+            idx = W.gate.select(sc) if taped_idx is None else taped_idx[r]
             w = gate_weights(W, xf, idx)
-            ev(h_mid, xf, ffn_pre, post2, comb2, idx, w)
+            sc_sg = mx.stop_gradient(sc)
+            p_all = sc_sg / (mx.sum(sc_sg, axis=-1, keepdims=True) + 1e-20)
+            ef_tok = (-mx.sum(p_all * mx.log(p_all + 1e-20), axis=-1)).astype(mx.float16)
+            w_sg = mx.stop_gradient(w).astype(mx.float32)
+            p_top = w_sg / (mx.sum(w_sg, axis=-1, keepdims=True) + 1e-20)
+            et_tok = (-mx.sum(p_top * mx.log(p_top + 1e-20), axis=-1)).astype(mx.float16)
+            ev(h_mid, xf, ffn_pre, post2, comb2, idx, w, ef_tok, et_tok)
             t0 = _tick("fwd_A2_F1_gate", t0)
             xfs.append(xf); mids.append((h_mid, post2, comb2, ffn_pre, attn_pre)); idxs.append(idx); wts.append(w)
+            ents.append((np.asarray(ef_tok, dtype=np.float16), np.asarray(et_tok, dtype=np.float16)))
+            del sc, sc_sg, p_all, ef_tok, w_sg, p_top, et_tok
         qmm_bank = self._qmm_bank(lora.get(XEXP))
         slots = None if qmm_bank is not None else [expert_slots(np.array(i), self.n_exp) for i in idxs]
         t0 = time.perf_counter()
@@ -451,7 +460,7 @@ class Layer:
             ev(outs[-1], moe_out)
             moe_outs.append(moe_out)
             t0 = _tick("fwd_shared_F2", t0)
-        store = {"moe_out": moe_outs, "idx": idxs, "w": wts, "slots": slots, "sel": sels}
+        store = {"moe_out": moe_outs, "idx": idxs, "w": wts, "slots": slots, "sel": sels, "router_ent": ents}
         if self.keep_ffn_side:
             store["ffn_side"] = [(m[4], m[0], xfs[r], m[1], m[2]) for r, m in enumerate(mids)]
         if self.keep_attn_side:

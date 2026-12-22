@@ -84,6 +84,8 @@ def parse_args(argv=None):
                     help="entry gs gate trains at lr * this")
     ap.add_argument("--gm-lr-mult", type=float, default=1.0,
                     help="entry gm gate trains at lr * this (1.0 for delta_rms_match; 10-15 for sushi-compat mHC)")
+    ap.add_argument("--b-lr-mult", type=float, default=1.0,
+                    help="entry.p*.b trains in its own clip/AdamW group at lr * this when != 1.0 (e.g. 40.0)")
     ap.add_argument("--lora-lr", type=float, default=3e-5, help="core / coda LoRA")
     ap.add_argument("--warmup-frac", type=float, default=0.05)
     ap.add_argument("--min-lr-ratio", type=float, default=0.1)
@@ -141,6 +143,12 @@ def parse_args(argv=None):
                     help="v4.1: target NLL margin below T=1 reference on uncertain tokens")
     ap.add_argument("--prog-margin-prev", type=float, default=0.025,
                     help="v4.1: target NLL margin below pass T-1 on T >= 3 steps")
+    ap.add_argument("--train-cd-omega", type=float, default=0.0,
+                    help="differentiable LoopCD-Hidden omega during training on T >= 2 supervised steps (e.g. 0.20)")
+    ap.add_argument("--train-cd-prob", type=float, default=1.0,
+                    help="probability per T >= 2 supervised micro-batch of applying --train-cd-omega (default 1.0)")
+    ap.add_argument("--train-cd-ref", default="prev", choices=["prev", "first"],
+                    help="reference pass for differentiable train-time LoopCD-Hidden")
     ap.add_argument("--targets", default="all",
                     help="'all' (8 sites) or comma-separated subset (e.g. wq_a,wkv,wq_b,wo_b,w2)")
     ap.add_argument("--indep-cursors", action="store_true",
@@ -244,7 +252,7 @@ def main(argv=None):
     cfg = S.SFTConfig(steps=a.steps, rows_per_step=a.rows_per_step, rows_per_pass=a.rows_per_pass,
                       pass_tokens=a.pass_tokens,
                       max_train_passes=a.max_train_passes, t2_prob=a.t2_prob, ret_frac=a.ret_frac, lr=a.lr,
-                      gate_lr_mult=a.gate_lr_mult, gm_lr_mult=a.gm_lr_mult,
+                      gate_lr_mult=a.gate_lr_mult, gm_lr_mult=a.gm_lr_mult, b_lr_mult=a.b_lr_mult,
                       lora_lr=a.lora_lr, wd=a.wd, warmup_frac=a.warmup_frac, min_lr_ratio=a.min_lr_ratio,
                       lam_kl=a.lam_kl, kl_on_all=not a.no_kl_on_all,
                       kl_window=a.kl_window, kl_topk=a.kl_topk, lam_stop=a.lam_stop,
@@ -269,7 +277,10 @@ def main(argv=None):
                       lora_round=a.lora_round,
                       router_warn_jaccard=a.router_warn_jaccard,
                       router_warn_load_entropy=a.router_warn_load_entropy,
-                      router_warn_weight_entropy=a.router_warn_weight_entropy)
+                      router_warn_weight_entropy=a.router_warn_weight_entropy,
+                      train_cd_omega=a.train_cd_omega,
+                      train_cd_prob=a.train_cd_prob,
+                      train_cd_ref=a.train_cd_ref)
     tr = S.LoopSFT(model, sup, ret, cfg, out, log=log)
     if tr.warmstart_info and not a.resume:
         log({"event": "warmstart", **tr.warmstart_info})
@@ -405,6 +416,9 @@ def val_record(model, rows, depths, scale, pass_tokens, control, step, event="va
             )
             if r_warns:
                 rec["router_warnings"] = r_warns
+        val_rt = getattr(model, "_last_val_router_telemetry", None)
+        if val_rt is not None:
+            rec["router_telemetry"] = val_rt
     if long_rows:
         lt = [1] if init else [2]
         by = {}
