@@ -48,9 +48,11 @@ See [`DESIGN_NEXT.md`](DESIGN_NEXT.md) for the full kernel-level architecture, S
 
 ```bash
 # 1. Download Looped-DeepSeek-V4.1-Flash-1214 adapter & install vllm_loop_next:
+python3 -m pip install -U huggingface_hub
 hf download sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214 \
   --local-dir ~/.dsv41-loop/Looped-DeepSeek-V4.1-Flash-1214
-pip install --no-build-isolation --no-deps -e ./vllm_loop_next
+pip install --no-deps ~/.dsv41-loop/Looped-DeepSeek-V4.1-Flash-1214/vllm_loop_next
+python3 -c "import importlib.metadata as m; assert any(e.name == 'dsv41_loop' for e in m.entry_points())"
 
 # 2. Launch vLLM with Phase-Gating, WO-B folding, L35 Halting Head, and Dynamic Depth:
 unset PYTORCH_CUDA_ALLOC_CONF
