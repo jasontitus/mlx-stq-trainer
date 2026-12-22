@@ -11,7 +11,7 @@ WRAP_PID="${1:?wrapper pid}"; RUN="${2:?run dir name}"; REF="${3:?reference json
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=10"
 n=0
 while true; do
-  st="$($SSH jason-m5-MacBook.local "[ $DRY = 1 ] || pgrep -f '[P]ython.*r0_train.py --round0' >/dev/null || { echo GONE; exit 0; }
+  st="$($SSH m5-max-host-MacBook.local "[ $DRY = 1 ] || pgrep -f '[P]ython.*r0_train.py --round0' >/dev/null || { echo GONE; exit 0; }
     sw=\$(sysctl -n vm.swapusage | awk '{gsub(\"M\",\"\",\$6); print int(\$6)}')
     pl=\$(sysctl -n kern.memorystatus_vm_pressure_level); fr=\$(df -g ~ | tail -1 | awk '{print \$4}')
     eq=\$(~/kforge-mlxtrainer/.venv/bin/python - <<'PY'
@@ -48,7 +48,7 @@ PY
   case "$eq" in MISMATCH*) why="${why:+$why; }sanity reference differs: $eq" ;; esac
   if [ -n "$why" ]; then
     [ "$DRY" = 1 ] && { echo "DRY: would SIGTERM $WRAP_PID: $why"; exit 0; }
-    $SSH jason-m5-MacBook.local "kill -TERM $WRAP_PID" 2>&1
+    $SSH m5-max-host-MacBook.local "kill -TERM $WRAP_PID" 2>&1
     echo "$(date +%T) TRIGGER: $why -> SIGTERM with_gpu_lock $WRAP_PID"; exit 0
   fi
   n=$((n + 1)); [ $((n % 10)) = 1 ] && echo "$(date +%T) ok: swap ${sw}MB pressure $pl free ${fr}GB step $step ${ts}s sanity $eq"

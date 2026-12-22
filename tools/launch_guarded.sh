@@ -9,13 +9,13 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 NAME="$1"; REF="$2"; CMD="$3"
 LOGDIR="${LAUNCH_LOGDIR:-/private/tmp/claude-501/-Users-jasontitus/895de326-5628-4ca3-841d-a38b6c535ff2/scratchpad/guarded}"
 mkdir -p "$LOGDIR"
-H=/Users/jasontitus/kforge-mlxtrainer
+H=~/kforge-mlxtrainer
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30 -o ServerAliveCountMax=10"
-$SSH jason-m5-MacBook.local "trap '' HUP; $CMD" > "$LOGDIR/launch-$NAME.out" 2>&1 &
+$SSH m5-max-host-MacBook.local "trap '' HUP; $CMD" > "$LOGDIR/launch-$NAME.out" 2>&1 &
 sp=$!
 wp=""
 for _ in $(seq 1 120); do
-  wp="$($SSH jason-m5-MacBook.local "sed -n 's/.*job pid \([0-9]*\).*/\1/p' $H/runs/$NAME.log.launch 2>/dev/null | tail -1" 2>/dev/null || true)"
+  wp="$($SSH m5-max-host-MacBook.local "sed -n 's/.*job pid \([0-9]*\).*/\1/p' $H/runs/$NAME.log.launch 2>/dev/null | tail -1" 2>/dev/null || true)"
   [ -n "$wp" ] && break
   kill -0 $sp 2>/dev/null || break
   sleep 5
@@ -23,11 +23,11 @@ done
 echo "$(date '+%F %T') $NAME: wrapper pid ${wp:-?}"
 gp=""
 if [ -n "$wp" ]; then
-  GUARD_EXEC="$SSH jason-m5-MacBook.local" /bin/bash "$HERE/run_guard.sh" "$wp" "$H/runs/$NAME" "$REF" > "$LOGDIR/guard-$NAME.out" 2>&1 &
+  GUARD_EXEC="$SSH m5-max-host-MacBook.local" /bin/bash "$HERE/run_guard.sh" "$wp" "$H/runs/$NAME" "$REF" > "$LOGDIR/guard-$NAME.out" 2>&1 &
   gp=$!
   for _ in $(seq 1 120); do  # memwatch on the trainer pid once the guard attached
     tp="$(sed -n 's/.*guard attached pid=\([0-9]*\).*/\1/p' "$LOGDIR/guard-$NAME.out" | head -1)"
-    [ -n "$tp" ] && { $SSH jason-m5-MacBook.local "nohup /bin/bash $H/adoption/memwatch_log.sh $tp $H/runs/$NAME.memwatch >/dev/null 2>&1 &" ; break; }
+    [ -n "$tp" ] && { $SSH m5-max-host-MacBook.local "nohup /bin/bash $H/adoption/memwatch_log.sh $tp $H/runs/$NAME.memwatch >/dev/null 2>&1 &" ; break; }
     kill -0 $gp 2>/dev/null || break
     sleep 2
   done

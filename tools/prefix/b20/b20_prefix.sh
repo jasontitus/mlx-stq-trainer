@@ -7,7 +7,7 @@ set -euo pipefail
 K="$HOME/Documents/Codex/2026-10-12/can-we-create-a-new-experiments/kforge"
 W="$HOME/experiments/mlx-stq-trainer-cache/prefix-work"; B="$W/b20"; cd "$B"
 MK="$K/runs/r1-markers"; D="$K/data/round1/b20"
-M5=jason-m5-MacBook.local; S="ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 $M5"
+M5=m5-max-host-MacBook.local; S="ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 $M5"
 MV=/Volumes/Mover/model-work/kforge-prefix-b20
 L="$HOME/experiments/mlx-stq-trainer/tools/with_gpu_lock.sh"
 PY="$W/venv-mlx/bin/python"
@@ -62,7 +62,7 @@ mkdir -p out_studio_smoke
 "$L" prefix-b20-smoke-studio -- "$PY" cpu_spec_produce_swap.py $COMMON --sidecars sidecars --keys keys_smoke.txt \
   --out out_studio_smoke --group 3 --threads 18 --run-id b20-smoke-studio --host-id jasons-studio --allow-studio \
   --start-floor-gb 30 --stop-floor-gb 20 >> "$B/smoke_studio.log" 2>&1 || stop "studio smoke rc $?"
-$S "cd ~/kforge-prefix/b20 && $HOME/kforge-mlxtrainer/tree-c1v/tools/with_gpu_lock.sh prefix-b20-smoke-m5 -- $W/venv-mlx/bin/python cpu_spec_produce_swap.py $COMMON --sidecars $MV/sidecars --keys keys_smoke.txt --out $MV/out_m5_smoke --group 3 --threads 16 --run-id b20-smoke-m5 --host-id jason-m5-max --start-floor-gb 100 --stop-floor-gb 60" > "$B/smoke_m5.log" 2>&1 || stop "m5 smoke rc $?"
+$S "cd ~/kforge-prefix/b20 && $HOME/kforge-mlxtrainer/tree-c1v/tools/with_gpu_lock.sh prefix-b20-smoke-m5 -- $W/venv-mlx/bin/python cpu_spec_produce_swap.py $COMMON --sidecars $MV/sidecars --keys keys_smoke.txt --out $MV/out_m5_smoke --group 3 --threads 16 --run-id b20-smoke-m5 --host-id m5-max-host-max --start-floor-gb 100 --stop-floor-gb 60" > "$B/smoke_m5.log" 2>&1 || stop "m5 smoke rc $?"
 mkdir -p out_m5_smoke
 rsync -a "$M5:$MV/out_m5_smoke/" out_m5_smoke/ >> "$LOG" 2>&1 || stop "rsync m5 smoke"
 "$PY" "$HOME/experiments/mlx-stq-trainer/tools/prefix/compare_entries.py" out_studio_smoke out_m5_smoke --out eq_result.json > eq_compare.out 2>&1 || stop "compare"
@@ -80,7 +80,7 @@ PY=$PY DRIVER=$B/cpu_spec_produce_swap.py LOCK=$L NICE=0 nohup /bin/bash ./produ
   --host-id jasons-studio --allow-studio --start-floor-gb 30 --stop-floor-gb 20 >> "$B/loop_studio.out" 2>&1 < /dev/null &
 log "studio loop pid $!"
 if [ "$BOTH" = 1 ]; then
-  $S "cd ~/kforge-prefix/b20 && PY=$W/venv-mlx/bin/python DRIVER=\$HOME/kforge-prefix/b20/cpu_spec_produce_swap.py LOCK=\$HOME/kforge-mlxtrainer/tree-c1v/tools/with_gpu_lock.sh NICE=0 nohup /bin/bash ./produce_loop.sh b20-m5 -- $COMMON --sidecars $MV/sidecars --keys keys_m5.txt --out $MV/out_m5 --group 12 --threads 16 --run-id b20-m5 --host-id jason-m5-max --start-floor-gb 100 --stop-floor-gb 60 > ~/kforge-prefix/b20/loop_m5.out 2>&1 < /dev/null & echo m5 loop pid \$!" >> "$LOG" 2>&1 || stop "m5 loop launch"
+  $S "cd ~/kforge-prefix/b20 && PY=$W/venv-mlx/bin/python DRIVER=\$HOME/kforge-prefix/b20/cpu_spec_produce_swap.py LOCK=\$HOME/kforge-mlxtrainer/tree-c1v/tools/with_gpu_lock.sh NICE=0 nohup /bin/bash ./produce_loop.sh b20-m5 -- $COMMON --sidecars $MV/sidecars --keys keys_m5.txt --out $MV/out_m5 --group 12 --threads 16 --run-id b20-m5 --host-id m5-max-host-max --start-floor-gb 100 --stop-floor-gb 60 > ~/kforge-prefix/b20/loop_m5.out 2>&1 < /dev/null & echo m5 loop pid \$!" >> "$LOG" 2>&1 || stop "m5 loop launch"
 fi
 # ---- done watch: pilot subset, then all; Studio entries are rsynced to Mover for the trainer
 pilot_done=0

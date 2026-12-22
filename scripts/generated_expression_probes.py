@@ -20,7 +20,7 @@ from pathlib import Path
 
 STAGE = Path(__file__).resolve().parents[1]
 CORPUS = STAGE / "artifacts/loss-fix/kernel-corpus-v1"
-MODEL = Path("/Users/jasontitus/models/DeepSeek-V4.1-Flash-streaming-repack-exl3-3.0bpw")
+MODEL = Path("~/models/DeepSeek-V4.1-Flash-streaming-repack-exl3-3.0bpw")
 SUM_CASES = [
     {"n": n, "threads": t}
     for n, t in [

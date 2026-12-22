@@ -77,7 +77,7 @@ on MLX 0.32.4 CPU. The suite covers:
 ## 4. First: the gate (any 128 GB Mac with the pack and the B20 cache)
 
 ```sh
-H=/Users/jasontitus/kforge-mlxtrainer; MV=/Volumes/Mover/model-work
+H=~/kforge-mlxtrainer; MV=/Volumes/Mover/model-work
 VIEW=~/experiments/mlx-stq-trainer-cache/prefix-work/view
 MLX_METAL_GPU_ARCH=applegpu_g16s tools/with_gpu_lock.sh loop-gate -- $H/.venv/bin/python tools/loop_gate.py \
   --pack $VIEW --entries $MV/kforge-prefix-b20/out_studio,$MV/kforge-prefix-b20/out_m5 \

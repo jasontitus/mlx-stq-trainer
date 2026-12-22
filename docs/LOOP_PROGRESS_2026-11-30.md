@@ -15,14 +15,14 @@ All coding evaluations below execute **real official `LiveCodeBench v6` unit tes
 | **`smoke4`** | Stock `1.75-bpw` STQ (`no loop`) | `MacStudio-2.local` *(Apple M1 Ultra 128GB)* | `sushi` `1.75bpw` (`c=1`) | `1/4` (`25.0%`, len=`1`) | `3` | `30,939` *(`25,451`)* | `2,142s` | `142.8m` | `14.4` |
 | **`smoke4`** | Stock Full-Res (`no loop`) | `api.deepinfra.com` *(Hosted FP Cluster)* | DeepInfra API (`c=8`) | **`4/4`** (`100.0%`, len=`4`) | `0` | `24,334` *(`24,334`)* | `226s` | `15.1m` | `107.7` |
 | **`smoke4`** | `R4-B'@100` (`loop=3`, `1.75-bpw`) | `MacStudio-2.local` *(Apple M1 Ultra 128GB)* | `sushi` `1.75bpw` (`c=1`) | `2/3` (`66.7%`, live `#4/4`) | `1` | `26,018` *(`22,642`)* | `4,152s` | `207.6m` | `6.3` |
-| **`smoke4`** | **`R4-B'@200` (`loop=2`, `1.75-bpw`)** | `Jason-M5-MacBook` *(Apple M5 Max 128GB)* | `sushi` `1.75bpw` (`c=1`) | **`3/4` (`75.0%`, len=`3`)** | `1` | **`26,517` *(`25,356`)*** | `1,086s` | `72.4m` | `24.4` |
+| **`smoke4`** | **`R4-B'@200` (`loop=2`, `1.75-bpw`)** | `m5-max-host` *(Apple M5 Max 128GB)* | `sushi` `1.75bpw` (`c=1`) | **`3/4` (`75.0%`, len=`3`)** | `1` | **`26,517` *(`25,356`)*** | `1,086s` | `72.4m` | `24.4` |
 | **`R13`** | Stock `1.75-bpw` STQ (`no loop`) | `MacStudio-2.local` *(Apple M1 Ultra 128GB)* | `sushi` `1.75bpw` (`c=1`) | `4/13` (`30.8%`, len=`4`) | `9` | `31,431` *(`28,422`)* | `1,917s` | `415.4m` | `16.4` |
 | **`R13`** | Stock Full-Res (`no loop`) | `api.deepinfra.com` *(Hosted FP Cluster)* | DeepInfra API (`c=8`) | **`8/13`** (`61.5%`, len=`8`) | `5` | `24,882` *(`19,953`)* | `235s` | `50.9m` | `105.9` |
 | **`R13`** | **`R4-B'@100` (`loop=2`, `1.75-bpw`)** | `MacStudio-2.local` *(Apple M1 Ultra 128GB)* | `sushi` `1.75bpw` (`c=1`) | **`6/13` (`46.2%`, len=`6`)** | `5` | **`25,741` *(`20,831`)*** | `3,304s` | `715.8m` | `7.8` |
 | **`lcb_v6_20`** | Stock `1.75-bpw` STQ (`no loop`) | `MacStudio-2.local` *(Apple M1 Ultra 128GB)* | `sushi` `1.75bpw` (`c=1`) | `15/20` (`75.0%`, len=`15`) | `4` | `14,364` *(`8,331`)* | `781s` | `260.4m` | `18.4` |
 | **`lcb_v6_20`** | Stock Full-Res (`no loop`) | `api.deepinfra.com` *(Hosted FP Cluster)* | DeepInfra API (`c=10`) | **`15/20`** (`75.0%`, len=`15`) | `4` | `12,686` *(`8,006`)* | `127s` | `42.4m` | `99.8` |
-| **`lcb_v6_20`** | `R4-B'@100` (`loop=2`, `1.75-bpw`) | `Jason-M5-MacBook` *(Apple M5 Max 128GB)* | `sushi` `1.75bpw` (`c=1`) | `14/20` (`70.0%`, **len=`16/20`**) | `6` | `14,889` *(`7,226`)* | `595s` | `198.2m` | `25.0` |
-| **`lcb_v6_20`** | **`R4-B'@200` (`loop=2`, `1.75-bpw`)** | `Jason-M5-MacBook` *(Apple M5 Max 128GB)* | `sushi` `1.75bpw` (`c=1`) | **`13/13` (`100.0%`)** *(live `#14/20`)* | **`0`** | **`7,700` *(`7,700`)*** | `327s` | `70.9m` | `23.5` |
+| **`lcb_v6_20`** | `R4-B'@100` (`loop=2`, `1.75-bpw`) | `m5-max-host` *(Apple M5 Max 128GB)* | `sushi` `1.75bpw` (`c=1`) | `14/20` (`70.0%`, **len=`16/20`**) | `6` | `14,889` *(`7,226`)* | `595s` | `198.2m` | `25.0` |
+| **`lcb_v6_20`** | **`R4-B'@200` (`loop=2`, `1.75-bpw`)** | `m5-max-host` *(Apple M5 Max 128GB)* | `sushi` `1.75bpw` (`c=1`) | **`13/13` (`100.0%`)** *(live `#14/20`)* | **`0`** | **`7,700` *(`7,700`)*** | `327s` | `70.9m` | `23.5` |
 
 ### 1.2 Key Coding, Token-Efficiency, and Host-Speed Findings
 1. **Substantial Real Pass@1 Gains over Stock `1.75-bpw` (`no loop`):**
@@ -37,7 +37,7 @@ All coding evaluations below execute **real official `LiveCodeBench v6` unit tes
 3. **14%–18% Fewer Completion Tokens on Hard Sets:**
    - Despite `loop=2` executing `52` effective layers vs `40` (`+30%` compute per token), it **reduces mean completion tokens by `14.3%` on `smoke4` (`30,939 → 26,517`) and `18.1%` on `R13` (`31,431 → 25,741`, and `28,422 → 20,831` = `-26.7%` on solved items)** because deeper per-token recurrence finishes hard derivations instead of spinning to the `32k` cap.
 4. **Why Tracking Host Hardware Matters (`3.1×` Local Speed Spread):**
-   - `Jason-M5-MacBook` (`Apple M5 Max 128GB`) runs `sushi` `1.75-bpw` `loop=2` at **`23.5–25.0 tok/s`** (`~5–18 min/problem`), whereas `MacStudio-2.local` (`Apple M1 Ultra 128GB`) runs `loop=2` at **`7.8 tok/s`** (`~55 min/problem` on `R13`) and `loop=3` at **`6.3 tok/s`** — a **`3.1×` single-stream throughput difference** purely from host memory/compute bandwidth.
+   - `m5-max-host` (`Apple M5 Max 128GB`) runs `sushi` `1.75-bpw` `loop=2` at **`23.5–25.0 tok/s`** (`~5–18 min/problem`), whereas `MacStudio-2.local` (`Apple M1 Ultra 128GB`) runs `loop=2` at **`7.8 tok/s`** (`~55 min/problem` on `R13`) and `loop=3` at **`6.3 tok/s`** — a **`3.1×` single-stream throughput difference** purely from host memory/compute bandwidth.
 
 ---
 

@@ -10,7 +10,7 @@ RS="${1:?resume step}"; RS6="$(printf '%06d' "$RS")"
 K="$HOME/Documents/Codex/2026-10-12/can-we-create-a-new-experiments/kforge"; MK="$K/runs/r1-markers"
 B="$HOME/experiments/mlx-stq-trainer-cache/prefix-work/b20"; CL="$K/runs/b20-chain"; LOG="$CL/full_v4.log"
 TRF="$HOME/experiments/mlx-stq-trainer-b20full"; PYV="$HOME/experiments/mlx-stq-trainer-cache/prefix-work/venv-mlx/bin/python"
-M5=jason-m5-MacBook.local; H=/Users/jasontitus/kforge-mlxtrainer; N=b20-main; NR="b20-main-r$RS"
+M5=m5-max-host-MacBook.local; H=~/kforge-mlxtrainer; N=b20-main; NR="b20-main-r$RS"
 log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
 mark() { echo "$(date '+%F %T') ${2:-}" > "$MK/$1"; log "MARK $1 ${2:-}"; }
 VAR=B20-39-KV

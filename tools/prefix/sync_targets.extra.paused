@@ -1,2 +1,2 @@
 # extra sync targets: <host> <root> <min-free-GB> (coordinator 2026-10-31 19:25: M5 Max on Mover/model-work, floor 100 GB)
-jason-m5-MacBook.local /Volumes/Mover/model-work/kforge-prefix-cache/round0 100
+m5-max-host-MacBook.local /Volumes/Mover/model-work/kforge-prefix-cache/round0 100

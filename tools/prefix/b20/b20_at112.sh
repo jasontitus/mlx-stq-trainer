@@ -13,8 +13,8 @@ K="$HOME/Documents/Codex/2026-10-12/can-we-create-a-new-experiments/kforge"; MK=
 B="$HOME/experiments/mlx-stq-trainer-cache/prefix-work/b20"; cd "$B"
 TRF="$HOME/experiments/mlx-stq-trainer-b20full"; PYR="$HOME/experiments/mlx-stq-trainer/.venv/bin/python"
 PYV="$HOME/experiments/mlx-stq-trainer-cache/prefix-work/venv-mlx/bin/python"
-M5=jason-m5-MacBook.local; S="ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 $M5"
-H=/Users/jasontitus/kforge-mlxtrainer; MV=/Volumes/Mover/model-work/kforge-prefix-b20
+M5=m5-max-host-MacBook.local; S="ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 $M5"
+H=~/kforge-mlxtrainer; MV=/Volumes/Mover/model-work/kforge-prefix-b20
 RC="$HOME/experiments/mlx-stq-trainer-cache/b20reader"
 AD="$K/runs/b20/adapters"; CL="$K/runs/b20-chain"; LOG="$CL/at112.log"
 GS="$HOME/experiments/sushi-dsv41-lora-up2/scripts/dsv41-lora"

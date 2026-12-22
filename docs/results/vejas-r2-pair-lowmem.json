@@ -31,8 +31,8 @@
   ],
   "started": "2026-10-31 10:53:17 PDT",
   "gpu_users_start": [
-   "2212 /Users/jasontitus/embed/llama-b10075/llama-server -m /Users/jasontitus/embed/bge-m3-FP16.gguf --embedding --pooling cls --host 0.0.0.0 --port 8090 --parall",
-   "2234 /usr/bin/caffeinate -is /Users/jasontitus/embed/llama-b10075/llama-server -m /Users/jasontitus/embed/bge-m3-FP16.gguf --embedding --pooling cls --host 0.0."
+   "2212 ~/embed/llama-b10075/llama-server -m ~/embed/bge-m3-FP16.gguf --embedding --pooling cls --host 0.0.0.0 --port 8090 --parall",
+   "2234 /usr/bin/caffeinate -is ~/embed/llama-b10075/llama-server -m ~/embed/bge-m3-FP16.gguf --embedding --pooling cls --host 0.0."
   ],
   "load1_start": 1.31640625,
   "policy": "bf16",
@@ -47,8 +47,8 @@
   "finished": "2026-10-31 10:55:33 PDT",
   "load1_end": 2.646484375,
   "gpu_users_end": [
-   "2212 /Users/jasontitus/embed/llama-b10075/llama-server -m /Users/jasontitus/embed/bge-m3-FP16.gguf --embedding --pooling cls --host 0.0.0.0 --port 8090 --parall",
-   "2234 /usr/bin/caffeinate -is /Users/jasontitus/embed/llama-b10075/llama-server -m /Users/jasontitus/embed/bge-m3-FP16.gguf --embedding --pooling cls --host 0.0."
+   "2212 ~/embed/llama-b10075/llama-server -m ~/embed/bge-m3-FP16.gguf --embedding --pooling cls --host 0.0.0.0 --port 8090 --parall",
+   "2234 /usr/bin/caffeinate -is ~/embed/llama-b10075/llama-server -m ~/embed/bge-m3-FP16.gguf --embedding --pooling cls --host 0.0."
   ]
  },
  "results": {

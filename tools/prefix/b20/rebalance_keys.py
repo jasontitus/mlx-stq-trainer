@@ -13,6 +13,6 @@ if move:
     newk = [k for k in ks if k in done or k in set(keep)]
     tmp = B / "keys_studio.txt.new"; tmp.write_text("\n".join(newk) + "\n"); os.replace(tmp, B / "keys_studio.txt")
     (B / "keys_m5_extra.txt").write_text("\n".join(move) + "\n")
-    subprocess.run(["rsync", "-a", str(B / "keys_m5_extra.txt"), "jason-m5-MacBook.local:kforge-prefix/b20/"], check=True)
-    subprocess.run(["ssh", "-o", "BatchMode=yes", "jason-m5-MacBook.local",
+    subprocess.run(["rsync", "-a", str(B / "keys_m5_extra.txt"), "m5-max-host-MacBook.local:kforge-prefix/b20/"], check=True)
+    subprocess.run(["ssh", "-o", "BatchMode=yes", "m5-max-host-MacBook.local",
                     "cd ~/kforge-prefix/b20 && cat keys_m5.txt keys_m5_extra.txt | awk 'NF && !s[$0]++' > keys_m5.txt.new && mv keys_m5.txt.new keys_m5.txt"], check=True)

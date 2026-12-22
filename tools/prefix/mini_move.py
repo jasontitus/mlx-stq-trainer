@@ -25,9 +25,9 @@ from pathlib import Path
 
 MINI = "opentestimony-mini.local"
 VEJAS = "Vejas-MacBook.local"
-MINI_OUT = "/Users/jasontitus/kforge-prefix/round0/out_train"
+MINI_OUT = "~/kforge-prefix/round0/out_train"
 VEJAS_MANIFEST = "~/kforge-prefix-cache/round0/apple-m4-pro/MANIFEST.sha256"
-M5 = "jason-m5-MacBook.local"
+M5 = "m5-max-host-MacBook.local"
 M5_MANIFEST = "/Volumes/Mover/model-work/kforge-prefix-cache/round0/apple-m4-pro/MANIFEST.sha256"
 STUDIO_COPIES = Path("~/experiments/mlx-stq-trainer-cache/prefix-work/round0/mini_copies").expanduser()
 LOG = Path("~/Documents/Codex/2026-10-12/can-we-create-a-new-experiments/kforge/LOG.md").expanduser()

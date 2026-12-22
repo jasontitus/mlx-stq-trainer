@@ -13,10 +13,10 @@ set -euo pipefail
 K="$HOME/Documents/Codex/2026-10-12/can-we-create-a-new-experiments/kforge"; MK="$K/runs/r1-markers"
 B="$HOME/experiments/mlx-stq-trainer-cache/prefix-work/b20"; cd "$B"
 TR="$HOME/experiments/mlx-stq-trainer-b20"
-H=/Users/jasontitus/kforge-mlxtrainer; M5=jason-m5-MacBook.local
+H=~/kforge-mlxtrainer; M5=m5-max-host-MacBook.local
 S="ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 $M5"
 MV=/Volumes/Mover/model-work/kforge-prefix-b20
-VIEW=/Users/jasontitus/experiments/mlx-stq-trainer-cache/prefix-work/view
+VIEW=~/experiments/mlx-stq-trainer-cache/prefix-work/view
 PYM="$H/.venv/bin/python"
 CL="$K/runs/b20-chain"; mkdir -p "$CL"; LOG="$CL/chain.log"
 log() { echo "$(date '+%F %T') $*" >> "$LOG"; }

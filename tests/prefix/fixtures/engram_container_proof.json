@@ -1,6 +1,6 @@
 {
  "release_dir": "/Volumes/Mover/model-work/deepseek-v41-1017.noindex/model/engram",
- "container_dir": "/Users/jasontitus/.sushi/models/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw-engram-internal",
+ "container_dir": "~/.sushi/models/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw-engram-internal",
  "layers": [
   {
    "layer": 1,

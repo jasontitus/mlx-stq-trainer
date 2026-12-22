@@ -6,7 +6,7 @@
 set -euo pipefail
 K="$HOME/Documents/Codex/2026-10-12/can-we-create-a-new-experiments/kforge"; MK="$K/runs/r1-markers"
 B="$HOME/experiments/mlx-stq-trainer-cache/prefix-work/b20"; cd "$B"
-S="ssh -o BatchMode=yes -o ConnectTimeout=15 jason-m5-MacBook.local"
+S="ssh -o BatchMode=yes -o ConnectTimeout=15 m5-max-host-MacBook.local"
 MV=/Volumes/Mover/model-work/kforge-prefix-b20
 LOG="$B/eta_watch.log"
 log() { echo "$(date '+%F %T') $*" >> "$LOG"; }

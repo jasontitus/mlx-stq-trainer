@@ -13,8 +13,8 @@ set -euo pipefail
 TAG="${1:?tag}"; MODE="${2:?local|m5}"
 K="$HOME/Documents/Codex/2026-10-12/can-we-create-a-new-experiments/kforge"; MK="$K/runs/r1-markers"
 B="$HOME/experiments/mlx-stq-trainer-cache/prefix-work/b20"
-M5=jason-m5-MacBook.local; S="ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 $M5"
-H=/Users/jasontitus/kforge-mlxtrainer
+M5=m5-max-host-MacBook.local; S="ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 $M5"
+H=~/kforge-mlxtrainer
 AD="$K/runs/b20/adapters"; CL="$K/runs/b20-chain"; LOG="$CL/early-$TAG.log"
 GS="$HOME/experiments/sushi-dsv41-lora-up2/scripts/dsv41-lora"
 PACKS="$HOME/.sushi/models/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw"

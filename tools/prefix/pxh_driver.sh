@@ -4,7 +4,7 @@ set -uo pipefail
 F="$HOME/experiments/flashb"
 REL="$F/runs/prefix_engram_proof.done"
 LOG="$F/runs/prefix_engram_proof.log"
-M=jason-m5-MacBook.local
+M=m5-max-host-MacBook.local
 log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
 trap 'log "exit: releasing hold"; touch "$REL"' EXIT
 log "waiting for the M5 queue to reach hold pxh1"

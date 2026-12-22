@@ -13,7 +13,7 @@
 #   run_guard.sh <wrapper pid> <run dir (absolute on the target)> <ref json (absolute on the target) | ->
 set -uo pipefail
 WRAP="${1:?wrapper pid}"; RUNDIR="${2:?run dir}"; REF="${3:?ref json or -}"
-EXEC="${GUARD_EXEC:-ssh -o BatchMode=yes -o ConnectTimeout=10 jason-m5-MacBook.local}"
+EXEC="${GUARD_EXEC:-ssh -o BatchMode=yes -o ConnectTimeout=10 m5-max-host-MacBook.local}"
 PY="${GUARD_PY:-~/kforge-mlxtrainer/.venv/bin/python}"
 IV="${GUARD_INTERVAL:-30}"; ATTACH_S="${GUARD_ATTACH_S:-300}"
 SWAP_MB="${GUARD_SWAP_MB:-12288}"; FREE_GB="${GUARD_FREE_GB:-20}"; RSS_MB="${GUARD_RSS_MB:-0}"  # 0 = off

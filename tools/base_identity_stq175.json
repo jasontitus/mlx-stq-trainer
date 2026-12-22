@@ -1,6 +1,6 @@
 {
  "pack": "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw (3090 copy, release identity files)",
- "source": "/Users/jasontitus/experiments/dpo10-mirror/rft1/rft1-s081/step-000081/adapter_config.json",
+ "source": "~/experiments/dpo10-mirror/rft1/rft1-s081/step-000081/adapter_config.json",
  "source_sha256": "c69a27098b138bd3af2a3718ce81ae5a71529e73a6ddbb640148fdbf6af22fe7",
  "note": "copied from a real 3090-trained adapter sushi accepted; the Studio's serving pack lacks engram/engram-manifest.json, so dsv41.adapter.checkpoint_identity cannot be recomputed here",
  "base_identity": {

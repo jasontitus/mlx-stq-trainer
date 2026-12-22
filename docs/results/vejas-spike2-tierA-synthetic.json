@@ -18,18 +18,18 @@
   ],
   "started": "2026-10-31 10:15:12 PDT",
   "gpu_users_start": [
-   "2212 /Users/jasontitus/embed/llama-b10075/llama-server -m /Users/jasontitus/embed/bge-m3-FP16.gguf --embedding --pooling cls --host 0.0.0.0 --port 8090 --parall",
-   "2234 /usr/bin/caffeinate -is /Users/jasontitus/embed/llama-b10075/llama-server -m /Users/jasontitus/embed/bge-m3-FP16.gguf --embedding --pooling cls --host 0.0."
+   "2212 ~/embed/llama-b10075/llama-server -m ~/embed/bge-m3-FP16.gguf --embedding --pooling cls --host 0.0.0.0 --port 8090 --parall",
+   "2234 /usr/bin/caffeinate -is ~/embed/llama-b10075/llama-server -m ~/embed/bge-m3-FP16.gguf --embedding --pooling cls --host 0.0."
   ],
   "load1_start": 13.853515625,
-  "pack": "/Users/jasontitus/kforge-mlxtrainer/pack-subset",
+  "pack": "~/kforge-mlxtrainer/pack-subset",
   "MLX_METAL_GPU_ARCH": "applegpu_g16s",
   "arch_effective": "applegpu_g16s",
   "finished": "2026-10-31 10:16:15 PDT",
   "load1_end": 6.177734375,
   "gpu_users_end": [
-   "2212 /Users/jasontitus/embed/llama-b10075/llama-server -m /Users/jasontitus/embed/bge-m3-FP16.gguf --embedding --pooling cls --host 0.0.0.0 --port 8090 --parall",
-   "2234 /usr/bin/caffeinate -is /Users/jasontitus/embed/llama-b10075/llama-server -m /Users/jasontitus/embed/bge-m3-FP16.gguf --embedding --pooling cls --host 0.0."
+   "2212 ~/embed/llama-b10075/llama-server -m ~/embed/bge-m3-FP16.gguf --embedding --pooling cls --host 0.0.0.0 --port 8090 --parall",
+   "2234 /usr/bin/caffeinate -is ~/embed/llama-b10075/llama-server -m ~/embed/bge-m3-FP16.gguf --embedding --pooling cls --host 0.0."
   ]
  },
  "results": {

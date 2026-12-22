@@ -14,10 +14,10 @@ set -euo pipefail
 K="$HOME/Documents/Codex/2026-10-12/can-we-create-a-new-experiments/kforge"; MK="$K/runs/r1-markers"
 B="$HOME/experiments/mlx-stq-trainer-cache/prefix-work/b20"; cd "$B"
 TRF="$HOME/experiments/mlx-stq-trainer-b20full"
-H=/Users/jasontitus/kforge-mlxtrainer; M5=jason-m5-MacBook.local
+H=~/kforge-mlxtrainer; M5=m5-max-host-MacBook.local
 S="ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 $M5"
 MV=/Volumes/Mover/model-work/kforge-prefix-b20
-VIEW=/Users/jasontitus/experiments/mlx-stq-trainer-cache/prefix-work/view
+VIEW=~/experiments/mlx-stq-trainer-cache/prefix-work/view
 PYM="$H/.venv/bin/python"; PYV="$HOME/experiments/mlx-stq-trainer-cache/prefix-work/venv-mlx/bin/python"
 CL="$K/runs/b20-chain"; LOG="$CL/full.log"
 log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
@@ -96,7 +96,7 @@ sys.path.insert(0, os.path.expanduser('~/experiments/mlx-stq-trainer-cache/prefi
 from exl3_mlx.prefix.writer import entry_name
 B = Path.cwd()
 z = np.load(B / "rows_b20.npz")
-out = subprocess.run(["ssh", "-o", "BatchMode=yes", "jason-m5-MacBook.local", "ls /Volumes/Mover/model-work/kforge-prefix-b20/out_m5 /Volumes/Mover/model-work/kforge-prefix-b20/out_studio"], capture_output=True, text=True, check=True).stdout.split()
+out = subprocess.run(["ssh", "-o", "BatchMode=yes", "m5-max-host-MacBook.local", "ls /Volumes/Mover/model-work/kforge-prefix-b20/out_m5 /Volumes/Mover/model-work/kforge-prefix-b20/out_studio"], capture_output=True, text=True, check=True).stdout.split()
 have = set(out) | {p.name for p in (B / "out_studio").iterdir()} | set((B / "out_studio/.moved_elsewhere").read_text().split() if (B / "out_studio/.moved_elsewhere").exists() else [])
 ks = [l.strip() for l in open(B / "keys_studio.txt") if l.strip()]
 allk = [l.strip() for l in open(B / "keys_all.txt") if l.strip()]
@@ -128,8 +128,8 @@ if move:
     newk = [k for k in ks if k in done or k in set(keep)]
     tmp = B / "keys_studio.txt.new"; tmp.write_text("\n".join(newk) + "\n"); os.replace(tmp, B / "keys_studio.txt")
     (B / "keys_m5_extra.txt").write_text("\n".join(move) + "\n")
-    subprocess.run(["rsync", "-a", str(B / "keys_m5_extra.txt"), "jason-m5-MacBook.local:kforge-prefix/b20/"], check=True)
-    subprocess.run(["ssh", "-o", "BatchMode=yes", "jason-m5-MacBook.local",
+    subprocess.run(["rsync", "-a", str(B / "keys_m5_extra.txt"), "m5-max-host-MacBook.local:kforge-prefix/b20/"], check=True)
+    subprocess.run(["ssh", "-o", "BatchMode=yes", "m5-max-host-MacBook.local",
                     "cd ~/kforge-prefix/b20 && cat keys_m5.txt keys_m5_extra.txt | awk 'NF && !s[$0]++' > keys_m5.txt.new && mv keys_m5.txt.new keys_m5.txt"], check=True)
 PYX
 fi

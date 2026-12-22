@@ -103,7 +103,7 @@ rsynced from, not the code it holds. Identify the code a run used by `env.script
 | `mlx-stq-trainer-repair-m5` | b20-full + `REPAIRTRAIN_M5_2026-11-07.patch` applied (same features, on the resume-capable tree) | repair-train prep for the M5 (not launched) | branch **`repair-rt-m5`** (db2bb76), including the patch file |
 | `mlx-stq-trainer-cache` (131 GB) | Work dir, not a tree. `prefix-work/` holds the pack `view/`, `venv-mlx/`, `out_studio` entries, and `b20/` drivers and logs. Also `b20reader/`, `ddiff/`, `r0-smoke-*`. | B20 cache production, all B20 chain drivers | Scripts and small lists are on **`b20-full`** (664d827): `prefix-work/*` is in `tools/prefix/` and `prefix-work/b20/*` is in `tools/prefix/b20/`. That covers 68 files: all `*.sh`, `*.py`, `*.txt` and `b20_args.txt`, with `done_keys.py`, `b20_eta_watch.sh`, `cpu_spec_produce_swap.py` and the key lists refreshed. Not versioned: files > 1 MB (`moved_hex.txt`, `rows_b20.npz`, `sweep_engram_sample_records.npz`), logs/`*.out`, backups, output json, and all subdirectories (entries, sidecars, view, venvs). |
 
-### M5 Max (`ssh Jason-M5-MacBook.local`, `~/kforge-mlxtrainer/`)
+### M5 Max (`ssh m5-max-host.local`, `~/kforge-mlxtrainer/`)
 
 | Copy | What it is | Used by | Code status |
 |---|---|---|---|
@@ -160,7 +160,7 @@ the M5 under `adoption/r0_launch.sh`, and are launched from the Studio by `tools
 
 ### Real command lines (from `runs/*.log.launch` on the M5 and `prefix-work/b20/b20_args.txt`)
 
-The real lines use absolute paths with `/Users/jasontitus`. They are shortened here: `$H = /Users/jasontitus/kforge-mlxtrainer`, `$MV = /Volumes/Mover/model-work`, `$VIEW = ~/experiments/mlx-stq-trainer-cache/prefix-work/view`.
+The real lines use absolute paths with `~`. They are shortened here: `$H = ~/kforge-mlxtrainer`, `$MV = /Volumes/Mover/model-work`, `$VIEW = ~/experiments/mlx-stq-trainer-cache/prefix-work/view`.
 
 ```sh
 # B20 main, as resumed at step 80 (cwd $H/tree-b20full, M5)
@@ -316,7 +316,7 @@ those rows. Deploy, dry-run, then run:
 
 ```sh
 rsync -a --exclude .git --exclude .venv --exclude runs ~/experiments/mlx-stq-trainer-repair-rt-m5-git/ \
-  Jason-M5-MacBook.local:kforge-mlxtrainer/tree-rtfast/
+  m5-max-host.local:kforge-mlxtrainer/tree-rtfast/
 # on the M5:
 cd ~/kforge-mlxtrainer/tree-rtfast && export H=$HOME/kforge-mlxtrainer MVR=/Volumes/Mover/model-work/kforge-prefix-rt1
 PACK=$HOME/experiments/mlx-stq-trainer-cache/prefix-work/view ENTRIES=$MVR/out_m5,$MVR/out_studio \

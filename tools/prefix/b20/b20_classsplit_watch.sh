@@ -5,7 +5,7 @@
 set -euo pipefail
 K="$HOME/Documents/Codex/2026-10-12/can-we-create-a-new-experiments/kforge"; MK="$K/runs/r1-markers"
 B="$HOME/experiments/mlx-stq-trainer-cache/prefix-work/b20"; PYV="$HOME/experiments/mlx-stq-trainer-cache/prefix-work/venv-mlx/bin/python"
-M5=jason-m5-MacBook.local; H=/Users/jasontitus/kforge-mlxtrainer
+M5=m5-max-host-MacBook.local; H=~/kforge-mlxtrainer
 LOG="$K/runs/b20-chain/classsplit.log"
 log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
 log "start pid $$"

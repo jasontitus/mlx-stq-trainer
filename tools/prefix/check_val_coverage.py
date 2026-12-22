@@ -1,7 +1,7 @@
 """Check every row of a frozen val rows file has an entry (key = input_ids[:-1]) in one class dir on Vejas."""
 import json, sys, subprocess
 import numpy as np
-sys.path.insert(0, "/Users/jasontitus/experiments/mlx-stq-trainer/src")
+sys.path.insert(0, "~/experiments/mlx-stq-trainer/src")
 from exl3_mlx.prefix.writer import entry_name
 rows = [json.loads(l) for l in open(sys.argv[1])]
 names = [entry_name(np.asarray(r["input_ids"], dtype=np.int64)[:-1]) for r in rows]

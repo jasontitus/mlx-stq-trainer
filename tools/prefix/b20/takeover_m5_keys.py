@@ -5,7 +5,7 @@ sys.path.insert(0, os.path.expanduser('~/experiments/mlx-stq-trainer-cache/prefi
 from exl3_mlx.prefix.writer import entry_name
 B = Path.cwd()
 z = np.load(B / "rows_b20.npz")
-out = subprocess.run(["ssh", "-o", "BatchMode=yes", "jason-m5-MacBook.local", "ls /Volumes/Mover/model-work/kforge-prefix-b20/out_m5 /Volumes/Mover/model-work/kforge-prefix-b20/out_studio"], capture_output=True, text=True, check=True).stdout.split()
+out = subprocess.run(["ssh", "-o", "BatchMode=yes", "m5-max-host-MacBook.local", "ls /Volumes/Mover/model-work/kforge-prefix-b20/out_m5 /Volumes/Mover/model-work/kforge-prefix-b20/out_studio"], capture_output=True, text=True, check=True).stdout.split()
 have = set(out) | {p.name for p in (B / "out_studio").iterdir()} | set((B / "out_studio/.moved_elsewhere").read_text().split() if (B / "out_studio/.moved_elsewhere").exists() else [])
 ks = [l.strip() for l in open(B / "keys_studio.txt") if l.strip()]
 allk = [l.strip() for l in open(B / "keys_all.txt") if l.strip()]

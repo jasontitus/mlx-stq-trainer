@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 CACHES = [("Vejas-MacBook.local", "~/kforge-prefix-cache/round0"),
-          ("jason-m5-MacBook.local", "/Volumes/Mover/model-work/kforge-prefix-cache/round0")]
+          ("m5-max-host-MacBook.local", "/Volumes/Mover/model-work/kforge-prefix-cache/round0")]
 LOG = Path("~/Documents/Codex/2026-10-12/can-we-create-a-new-experiments/kforge/LOG.md").expanduser()
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 

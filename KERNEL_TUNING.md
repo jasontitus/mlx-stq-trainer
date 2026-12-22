@@ -199,14 +199,14 @@ cd ~/experiments/exl3-qlora/apple
 export EXL3_MODEL="$HOME/models/DeepSeek-V4.1-Flash-streaming-repack-exl3-3.0bpw"
 
 uv run exl3-mlx ktune snapshot \
-  --source jason-m5-macbook:/Volumes/Scratch/model-work/ktune \
+  --source m5-max-host-macbook:/Volumes/Scratch/model-work/ktune \
   --output artifacts/ktune-20261012/source
 
 uv run exl3-mlx ktune prepare \
   --source artifacts/ktune-20261012/source --model "$EXL3_MODEL" \
   --output artifacts/ktune-20261012/full-parent-inspection \
   --context-mode parent_files \
-  --parent-repo jason-m5-macbook:/Volumes/Scratch/model-work/metaltune/data/repos/mlxfast-qwen38-125b-a6b-engine \
+  --parent-repo m5-max-host-macbook:/Volumes/Scratch/model-work/metaltune/data/repos/mlxfast-qwen38-125b-a6b-engine \
   --case-id official:qwen38-125b-a6b-mlx-v1:1a621870-4993-4c43-9472-6f7d8f745140
 ```
 
@@ -218,7 +218,7 @@ uv run exl3-mlx ktune finetune \
   --source artifacts/ktune-20261012/source --model "$EXL3_MODEL" \
   --output artifacts/ktune-20261012/full-parent-pilot-development \
   --context-mode parent_files \
-  --parent-repo jason-m5-macbook:/Volumes/Scratch/model-work/metaltune/data/repos/mlxfast-qwen38-125b-a6b-engine \
+  --parent-repo m5-max-host-macbook:/Volumes/Scratch/model-work/metaltune/data/repos/mlxfast-qwen38-125b-a6b-engine \
   --case-id official:qwen38-125b-a6b-mlx-v1:1a621870-4993-4c43-9472-6f7d8f745140 \
   --steps 1 --rank 4 --learning-rate 1e-5 \
   --profile development --memory-gib 80 --reserve-gib 12 \
@@ -300,7 +300,7 @@ links, path traversal, duplicate archive entries and unexpected files are reject
 from exl3_mlx.ktune_data import snapshot_ktune
 
 snapshot_ktune(
-    "jason-m5-macbook:/Volumes/Scratch/model-work/ktune",
+    "m5-max-host-macbook:/Volumes/Scratch/model-work/ktune",
     "artifacts/ktune-source",
 )
 ```
@@ -464,7 +464,7 @@ report = import_ktune(
 ```
 
 For the copied Qwen archive, an available remote is
-`jason-m5-macbook:/Volumes/Scratch/model-work/metaltune/data/repos/mlxfast-qwen38-125b-a6b-engine`.
+`m5-max-host-macbook:/Volumes/Scratch/model-work/metaltune/data/repos/mlxfast-qwen38-125b-a6b-engine`.
 Use that string as `parent_repo` with the exact pilot `selected_case_ids` above.
 Read-only SSH Git queries retain host-key checks, quote every argument, and cap
 each query at 30 seconds and 16 MiB of output. No clone or remote writes are needed.

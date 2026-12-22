@@ -9,8 +9,8 @@ N="${1:?run name}"
 K="$HOME/Documents/Codex/2026-10-12/can-we-create-a-new-experiments/kforge"; MK="$K/runs/r1-markers"
 B="$HOME/experiments/mlx-stq-trainer-cache/prefix-work/b20"; cd "$B"
 TRF="$HOME/experiments/mlx-stq-trainer-b20full"; PYR="$HOME/experiments/mlx-stq-trainer/.venv/bin/python"
-M5=jason-m5-MacBook.local; S="ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 $M5"
-MV=/Volumes/Mover/model-work/kforge-prefix-b20; H=/Users/jasontitus/kforge-mlxtrainer
+M5=m5-max-host-MacBook.local; S="ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 $M5"
+MV=/Volumes/Mover/model-work/kforge-prefix-b20; H=~/kforge-mlxtrainer
 RC="$HOME/experiments/mlx-stq-trainer-cache/b20reader"; mkdir -p "$RC/entries"
 SRC="$K/runs/b20/$N-src"; OUT="$K/runs/b20/$N"; mkdir -p "$SRC/ckpt" "$OUT"
 LOG="$K/runs/b20-chain/reader_daemon.log"
