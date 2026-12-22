@@ -1,5 +1,10 @@
 # Agent Engineering & Optimization Guardrails (`mlx-stq-trainer`)
 
+## Hard Zero-Spend Rule (NEVER Spend `$0.01+` Without Asking First)
+
+- **Hard Ban on Unapproved Paid Cloud / API Spend (`$0.00` Default):** NEVER spend a single cent (`$0.01+`) on **any** paid API, serverless LLM endpoint (`DeepInfra`, `OpenAI`, `Anthropic`, `Together`, `Fireworks`, etc.), cloud VM (`GCP`, `AWS`), or GPU pod (`RunPod`) without **asking the user first**, quoting the projected dollar cost, and receiving explicit user approval.
+- **Local-First Mandate:** Default all generation, trace synthesis, and evaluation to **100% local Apple Silicon** (`128 GB M5 Max`, `128 GB Mac Studio M1 Ultra`, `64 GB M2 Max`) at `$0.00` cloud spend.
+
 ## Mandatory Pre-Optimization Gate (Never Waste Rounds on Ineffective Optimizations)
 
 Before writing or benchmarking **any** Metal kernel, MLX op fusion, CPU/AMX helper, or runtime/streaming optimization, verify **all five gates up front**. Reject any candidate that fails a gate before writing code:
