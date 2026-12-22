@@ -25,3 +25,10 @@ Before writing or benchmarking **any** Metal kernel, MLX op fusion, CPU/AMX help
    - RunPod REST `/v2/pods/{id}/exec` caps commands at 4 KB, returns `exitCode: None` near 24s, and causes `pgrep -f` / `pkill -f` to self-match `/bin/bash -c`. Use direct SSH and explicit PID files.
 4. **Match `reasoning_effort` Between `TurnEncoder` Training (`"medium"`) and `vLLM` Eval:**
    - Evaluate concise-CoT adapters with matched `reasoning_effort="medium"` (or `max_tokens >= 32768` if specifically testing `"high"`) so `max_tokens=16384` never truncates `<think>`, and always set server-side `stopAt` + `finally:` pod termination.
+
+## Mandatory Benchmark & Publication Reporting Guardrails
+
+1. **Always State Exact Model Version & Checkpoint Identifiers Everywhere:**
+   - Never write unversioned or ambiguous model names (such as bare `DeepSeek`, `DeepSeek-V4.1-Flash`, `"Stock Cloud"`, or `"Raw Frontier Model"`). Always state the exact version tag and parameter/memory tier across prose, headings, tables, footnotes, chart axes/legends, and social cards (e.g., **`DeepSeek-V4.1-Flash-1214`** vs. `1017`, **`Mistral 5 Nano (95B-A7B)`**, **`Inkling-2-Mini (26.4B-A3.4B, ~18.6 GB on 32 GB+ Macs)`**).
+2. **Report Wall-Clock Time With Exact Timing Hardware:**
+   - Report pure wall-clock runtime (`wall_ms` / `gpu_us`) together with the exact hardware where timing or token/s throughput was measured, using PMU cycle counters only as an internal anti-turbo-drift check.
