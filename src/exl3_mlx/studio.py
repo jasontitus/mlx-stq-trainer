@@ -178,6 +178,7 @@ class StudioState:
                             command += [
                                 part
                                 for key, item in resources.items()
+                                if item is not None
                                 for part in ("--" + key.replace("_", "-"), str(item))
                             ]
                 elif action == "compare":

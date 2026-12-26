@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from exl3_mlx import studio
+from exl3_mlx import sft_cli, studio
 from exl3_mlx.sft import SFTConfig, SFTTrainer
 
 
@@ -165,6 +165,37 @@ def test_studio_records_profile_and_only_overrides_resume_when_requested(
     assert all("--chunk-size" not in command for command in calls)
     with pytest.raises(ValueError, match="Unknown resource"):
         state.action({"action": "train", "steps": 2, "resources": {"chunk_size": 512}})
+
+
+@pytest.mark.parametrize("disk_cache", [None, "/caches/prefix"])
+def test_resource_override_starts_the_training(monkeypatch, state, tmp_path, disk_cache):
+    """The page always sends a profile and never the disk cache fields; the built command must get through the CLI."""
+    calls = []
+    monkeypatch.setattr(
+        studio.subprocess,
+        "Popen",
+        lambda command, **kwargs: (
+            calls.append(command) or SimpleNamespace(pid=1234, poll=lambda: 0)
+        ),
+    )
+    trained = []
+    monkeypatch.setattr(sft_cli.SFTTrainer, "_manifest", lambda self, **_: None)
+    monkeypatch.setattr(
+        sft_cli.SFTTrainer, "train", lambda self, **_: trained.append(self.args) or {"ok": True}
+    )
+    target = project(tmp_path / "existing")
+    manifest = json.loads((target / "project.json").read_text())
+    manifest["model"] = "M"
+    if disk_cache:
+        manifest["config"].update(prefix_disk_cache=disk_cache, prefix_disk_cache_gib=5.0)
+    (target / "project.json").write_text(json.dumps(manifest))
+    state.project = target
+    for resources in ({"profile": "development", "memory_gib": 64.0}, {"memory_gib": 64.0}):
+        state.action({"action": "train", "steps": 2, "resources": resources})
+        assert calls[-1][3] == "exl3_mlx.sft_cli"
+        assert sft_cli.main(calls[-1][4:]) == 0
+        assert trained[-1].memory_gib == 64.0
+        assert trained[-1].prefix_disk_cache == (None if "profile" in resources else disk_cache)
 
 
 def test_authorized_upload_stays_inside_studio_directory(monkeypatch, state):
