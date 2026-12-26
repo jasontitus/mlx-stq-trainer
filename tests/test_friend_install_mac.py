@@ -148,6 +148,15 @@ def test_the_printed_evaluation_command_uses_the_installed_weights(mac, tmp_path
     assert p.stdout == f"eval sees: {ssd}\n", p.stderr
 
 
+def test_a_relative_weights_path_means_the_same_from_every_directory(mac, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    rc, out = mac.install(STQ_PACK_DIR="ssd/stq", GETS="config.json model-layer-00.safetensors")
+    assert rc == 0, out
+    (cmd,) = [l for l in out.splitlines() if "./run_friend_eval 2" in l]
+    assert f"STQ_PACK_DIR={tmp_path}/ssd/stq " in cmd  # it changes into the kit first
+    assert f"PACK=\"${{STQ_PACK_DIR:-{tmp_path}/ssd/stq}}\"" in (mac.home / ".local/bin/dsv41-loop-serve").read_text()
+
+
 def test_an_interrupted_kit_download_is_not_taken_for_an_installed_kit(mac, tmp_path):
     kit = mac.home / ".dsv41-loop" / "dsv41-loop-friend-eval-kit"
     src = tmp_path / "src" / kit.name

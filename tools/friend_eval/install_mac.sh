@@ -93,6 +93,7 @@ find_existing_pack() {
 # 2. Resolve existing STQ weights FIRST across ~/.sushi/models and ~/.cache/huggingface so 0 GB is re-downloaded!
 QUANT="${QUANT:-auto}"
 STQ_PACK="${STQ_PACK_DIR:-}"
+case "$STQ_PACK" in ''|/*) ;; *) STQ_PACK="$PWD/$STQ_PACK" ;; esac  # the launcher and the eval start elsewhere
 FOUND_175="$(find_existing_pack "DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw" || true)"
 FOUND_270="$(find_existing_pack "DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw" || true)"
 
