@@ -21,8 +21,11 @@ trap 'rm -f "$UP.$port"; echo "stopped server" >> "$CALLS"; exit 0' TERM
 printf '%b' "${SERVER_LOG:-}"
 touch "$UP.$port"
 while :; do sleep 0.1; done'''
-GRADER = '''import os, sys, time
+GRADER = '''import os, subprocess, sys, time
 a = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+if "PROGRAM_PID" in os.environ:  # as run_untrusted starts the code it grades: in a session of its own
+    p = subprocess.Popen(["sleep", "300"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    print(p.pid, file=open(os.environ["PROGRAM_PID"], "w"))
 print("grade", a["--arm"], file=open(os.environ["CALLS"], "a"))
 time.sleep(float(os.environ.get("GRADE_S", "0")))
 '''
@@ -191,6 +194,19 @@ def test_a_signal_also_stops_the_servers_of_parallel_cells(mac, tmp_path):
     rc, out, _ = mac.signal_while_grading(signal.SIGTERM, False, 2, "2-3", "--workers", "2", STQ_PACK_DIR=d)
     assert rc == 143 and len(mac.calls("server")) == len(mac.calls("stopped")) == 2, out
     assert "lcb_eval.py" not in out and "--serve" not in out
+
+
+@pytest.mark.parametrize("workers", ["1", "2"])
+def test_a_signal_ends_the_program_that_is_being_graded(mac, tmp_path, workers):
+    """On a Mac nothing else does: sandbox-exec has no --die-with-parent, and the grader's time limit goes with it."""
+    f = tmp_path / "program"
+    rc, out, _ = mac.signal_while_grading(signal.SIGTERM, False, int(workers), "2-3", "--workers", workers,
+                                          STQ_PACK_DIR=_pack(tmp_path / "pack"), PROGRAM_PID=f)
+    pid = f.read_text().strip()
+    left = subprocess.run(["ps", "-o", "args=", "-p", pid], capture_output=True, text=True).stdout
+    if "sleep 300" in left:
+        os.kill(int(pid), signal.SIGKILL)
+    assert rc == 143 and "sleep 300" not in left, out
 
 
 def test_parallel_cells_run_to_the_end(mac, tmp_path):

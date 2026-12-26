@@ -16,21 +16,28 @@ RELEASE_URL="https://github.com/jasontitus/dsv41-loop-eval/releases/latest/downl
 # Top-level process tracking & clean signal teardown (prevents orphaned 130GB sushi / 400GB vLLM servers!)
 ACTIVE_PIDS=()
 CLEANUP_S=20
+GRADER=""
 cleanup() {
-  local p i alive
+  local p i alive graded=""
   trap '' INT TERM HUP  # a second Ctrl-C must not cut this short
+  # the program being graded is in a session of its own, and on a Mac nothing else ends it once the grader is gone
+  [ -z "$GRADER" ] || graded="$(pgrep -P "$GRADER" 2>/dev/null)"
   for p in "${ACTIVE_PIDS[@]:-}"; do
     [ -n "$p" ] && kill -TERM "$p" 2>/dev/null || true
   done
   for ((i = 0; i < CLEANUP_S; i++)); do
     alive=0
     for p in "${ACTIVE_PIDS[@]:-}"; do [ -n "$p" ] && kill -0 "$p" 2>/dev/null && alive=1; done
-    [ "$alive" = 1 ] || return 0
+    [ "$alive" = 1 ] || break
     sleep 1
   done
-  for p in "${ACTIVE_PIDS[@]:-}"; do
-    [ -n "$p" ] && kill -KILL "$p" 2>/dev/null || true
-  done
+  if [ "$alive" = 1 ]; then
+    for p in "${ACTIVE_PIDS[@]:-}"; do
+      [ -n "$p" ] && kill -KILL "$p" 2>/dev/null || true
+    done
+  fi
+  # only now: a grader that is still there would note its death as a wrong answer
+  for p in $graded; do kill -KILL "$p" 2>/dev/null || true; done
 }
 # A signal ends the whole run, not only the current cell: exit, and let the EXIT trap clean up
 arm_traps() {
@@ -46,7 +53,9 @@ waited() {
   "$@" <&0 &  # <&0: else a background command reads /dev/null, not the program given to waited
   local pid=$! rc
   ACTIVE_PIDS+=("$pid")
+  [ "${2:-}" != "$LCB_EVAL" ] || GRADER="$pid"
   wait "$pid"; rc=$?
+  GRADER=""
   drop_pid "$pid"
   return "$rc"
 }
