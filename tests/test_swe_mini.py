@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -107,6 +108,63 @@ def test_summary_counts_resolved_over_the_valid_set():
     assert s["resolved"] == 2 and s["resolved_rate"] == 0.4 and s["resolved_rate_attempted"] == 0.5
     assert s["empty_patch"] == 1 and s["grade_errors"] == 0 and s["max_peak_prompt_tokens"] == 43
     assert s["by_repo"]["django/django"] == {"n": 3, "resolved": 1, "rate": 1 / 3}
+
+
+@pytest.fixture
+def harness(tmp_path, monkeypatch):
+    """swebench 4.1.0's run_instance as far as eval_patch sees it: an existing report is the answer, whatever the patch;
+    else the patch is written to patch.diff and tried ('good' in it resolves)."""
+    ran = []
+
+    def run_instance(spec, pred, rm_image, force_rebuild, client, run_id, timeout):
+        d = Path("logs") / run_id / pred["model_name_or_path"] / spec.instance_id
+        if (d / "report.json").exists():
+            return
+        d.mkdir(parents=True, exist_ok=True)
+        ran.append(pred["model_patch"])
+        (d / "patch.diff").write_text(pred["model_patch"])
+        (d / "run_instance.log").write_text("Test runtime: 12.50 seconds")
+        (d / "report.json").write_text(json.dumps({spec.instance_id: {"resolved": "good" in pred["model_patch"]}}))
+
+    for name, attrs in {"swebench": {}, "swebench.harness": {},
+                        "swebench.harness.constants": {"RUN_EVALUATION_LOG_DIR": Path("logs")},
+                        "swebench.harness.run_evaluation": {"run_instance": run_instance}}.items():
+        mod = types.ModuleType(name)
+        vars(mod).update(attrs)
+        monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.chdir(tmp_path)
+    images = {"img": "sha256:1"}
+    client = types.SimpleNamespace(images=types.SimpleNamespace(get=lambda k: types.SimpleNamespace(id=images[k])))
+    spec = types.SimpleNamespace(instance_id="i1", instance_image_key="img")
+    return types.SimpleNamespace(ran=ran, images=images, logs=tmp_path / "logs" / "r" / "arm",
+                                 grade=lambda patch: S.eval_patch(spec, patch, "arm", "r", client))
+
+
+def test_a_changed_patch_is_graded_and_not_given_the_old_verdict(harness):
+    assert harness.grade("good\n")["resolved"]
+    again = harness.grade("good\n")  # a resume: from the report
+    assert again["resolved"] and again["wall_s"] is None and harness.ran == ["good\n"]
+    r = harness.grade("bad\n")
+    assert r["completed"] and not r["resolved"] and r["wall_s"] is not None and harness.ran == ["good\n", "bad\n"]
+    kept, = harness.logs.glob("i1.stale-*")  # the old logs are not lost
+    assert (kept / "patch.diff").read_text() == "good\n" and (kept / "report.json").exists()
+
+
+def test_a_report_of_a_rebuilt_image_is_not_reused(harness):
+    harness.grade("good\n")
+    harness.images["img"] = "sha256:2"
+    harness.grade("good\n")
+    assert len(harness.ran) == 2
+    harness.grade("good\n")
+    del harness.images["img"]  # the image is gone, the verdict on this patch stays
+    assert harness.grade("good\n")["resolved"] and len(harness.ran) == 2
+
+
+def test_an_older_report_without_an_image_id_counts_for_its_own_patch(harness):
+    harness.grade("good\n")
+    (harness.logs / "i1" / "image_id.txt").unlink()
+    assert harness.grade("good\n")["resolved"] and len(harness.ran) == 1
+    assert not harness.grade("bad\n")["resolved"] and len(harness.ran) == 2
 
 
 # ---- end to end ------------------------------------------------------------------------------------------------------

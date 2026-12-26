@@ -313,6 +313,30 @@ def cmd_build(a):
 
 
 # ---- grading (official harness, arm64 specs) -------------------------------------------------------------------------
+def _image_id(client, key):
+    try:
+        return client.images.get(key).id
+    except Exception:  # noqa: BLE001 - no such image, or no docker: a report that is there stays usable
+        return None
+
+
+def _set_stale_report_aside(log_dir: Path, patch: str, image: str | None) -> bool:
+    """swebench returns an existing report.json whatever patch it is asked about. True when the one in log_dir answers
+    for this patch on this image; one that does not is moved aside with its logs, so that the patch is really run.
+    Reports from before 2026-12-26 do not name their image: for those only the patch is compared."""
+    if not (log_dir / "report.json").exists():
+        return False
+    ran, on = log_dir / "patch.diff", log_dir / "image_id.txt"  # swebench writes the first, eval_patch the second
+    same_patch = ran.exists() and ran.read_bytes() == patch.encode(errors="surrogatepass")
+    if same_patch and (image is None or not on.exists() or on.read_text() == image):
+        return True
+    aside = log_dir.with_name(f"{log_dir.name}.stale-{time.strftime('%Y%m%d-%H%M%S')}")
+    log_dir.rename(aside)
+    print(f"{log_dir.name}: the report there is of another {'image' if same_patch else 'patch'}; grading again "
+          f"(old logs: {aside})", flush=True)
+    return False
+
+
 def eval_patch(spec, patch, model_name, run_id, client, timeout=1800):
     """swebench run_instance on one prediction; returns the report fields we use. Never removes images.
 
@@ -320,8 +344,9 @@ def eval_patch(spec, patch, model_name, run_id, client, timeout=1800):
     from swebench.harness.constants import RUN_EVALUATION_LOG_DIR
     from swebench.harness.run_evaluation import run_instance
     iid = spec.instance_id
-    log_dir = RUN_EVALUATION_LOG_DIR / run_id / model_name.replace("/", "__") / iid
-    cached = (log_dir / "report.json").exists()
+    log_dir = Path(RUN_EVALUATION_LOG_DIR / run_id / model_name.replace("/", "__") / iid)
+    image = _image_id(client, spec.instance_image_key)
+    cached = _set_stale_report_aside(log_dir, patch, image)
     t = time.perf_counter()
     run_instance(spec, {"instance_id": iid, "model_name_or_path": model_name, "model_patch": patch}, False, False,
                  client, run_id, timeout)
@@ -334,6 +359,8 @@ def eval_patch(spec, patch, model_name, run_id, client, timeout=1800):
         out["test_s"] = round(float(m.group(1).replace("_", "")), 1)
     rep_f = Path(log_dir) / "report.json"
     if rep_f.exists():
+        if not cached and image:
+            (log_dir / "image_id.txt").write_text(image)
         rep = json.loads(rep_f.read_text())[iid]
         ts = rep.get("tests_status") or {}
         out.update(completed=True, resolved=bool(rep.get("resolved")), applied=rep.get("patch_successfully_applied"),
