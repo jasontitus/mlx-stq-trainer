@@ -1,11 +1,14 @@
 """tools/bench/lcb_eval.py: the looped-Qwen LiveCodeBench grader (functional + stdin), the sandbox around model code,
 the stratified subset, and one end-to-end run against a fake OpenAI chat server."""
+import base64
 import json
 import os
+import pickle
 import subprocess
 import sys
 import threading
 import time
+import zlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -130,6 +133,21 @@ def test_macos_profile_with_a_workspace_allows_writes_only_there(tmp_path):
     assert argv[0] == "/usr/bin/sandbox-exec" and argv[-1] == "py" and "(deny network*)(deny file-write*)" in argv[2]
     assert argv[2].count("subpath") == 1 and f'(subpath "{tmp_path.resolve()}")' in argv[2]
     assert E._sandbox_argv("sandbox-exec", ["py"])[2] == E.SANDBOX
+
+
+def test_private_tests_are_unpickled_as_plain_data(tmp_path):
+    cases = [{"input": "5 7\n", "output": "12\n", "testtype": "stdin"}]
+    pack = lambda o: base64.b64encode(zlib.compress(pickle.dumps(o))).decode()  # noqa: E731
+    it = dict(_stdin_item(), private_test_cases=pack(json.dumps(cases)))  # the dataset's own format
+    assert E.decode_lcb_tests(it)[1:] == cases
+    mark = tmp_path / "ran"
+
+    class Evil:
+        def __reduce__(self):
+            return os.mkdir, (str(mark),)
+    with pytest.raises(pickle.UnpicklingError):
+        E.decode_lcb_tests(dict(it, private_test_cases=pack(Evil())))
+    assert not mark.exists()
 
 
 def test_subset_is_stratified_and_deterministic():

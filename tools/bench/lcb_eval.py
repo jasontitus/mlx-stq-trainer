@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import base64
 import functools
+import io
 import json
 import os
 import pickle
@@ -153,6 +154,13 @@ def run_untrusted(argv, *, read=(), work=None, **kw):
     return subprocess.run(_sandbox_argv(kind, argv, read, work), env=_clean_env(), **kw)
 
 
+class _NoGlobals(pickle.Unpickler):
+    """The private tests are a pickled str. A pickle that names any class or function could run code here, on load."""
+
+    def find_class(self, module, name):
+        raise pickle.UnpicklingError(f"test data must be plain, not {module}.{name}")
+
+
 # ---- looped-Qwen grader (unchanged logic) --------------------------------------------------------------------------
 def extract_code(text: str, thinking: bool) -> Optional[str]:
     if "</think>" in text:
@@ -175,7 +183,7 @@ def decode_lcb_tests(item: dict) -> list[dict]:
     try:
         priv = json.loads(priv_raw)
     except Exception:
-        priv = json.loads(pickle.loads(zlib.decompress(base64.b64decode(priv_raw.encode("utf-8")))))
+        priv = json.loads(_NoGlobals(io.BytesIO(zlib.decompress(base64.b64decode(priv_raw.encode("utf-8"))))).load())
     tests.extend(priv)
     return tests
 
