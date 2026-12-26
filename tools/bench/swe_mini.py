@@ -704,6 +704,8 @@ def cmd_run(a):
 def cmd_grade(a):
     """Grade results.jsonl with the swebench harness (arm64 images, logs under <out>/logs) and write summary.json."""
     import docker
+    if a.ids and a.ids != str(VALID_IDS) and not Path(a.ids).exists():  # the rate would be over the finished rows only
+        raise SystemExit(f"no such --ids file: {a.ids}")
     out = Path(a.out).resolve()
     os.chdir(out)
     results = [json.loads(x) for x in (out / "results.jsonl").read_text().splitlines()]
@@ -805,6 +807,9 @@ def main(argv=None):
             r.add_argument("--request-timeout", type=float, default=7200)
             r.add_argument("--no-grade", action="store_true")
     a = ap.parse_args(argv)
+    for k in ("dataset", "ids"):  # build, validate and grade change the directory before they read these
+        if getattr(a, k):
+            setattr(a, k, os.path.abspath(getattr(a, k)))
     _renice()
     _quiet_env()
     if a.cmd != "run":

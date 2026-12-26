@@ -167,6 +167,29 @@ def test_an_older_report_without_an_image_id_counts_for_its_own_patch(harness):
     assert not harness.grade("bad\n")["resolved"] and len(harness.ran) == 2
 
 
+def test_grade_reads_relative_ids_and_dataset_from_where_it_was_started(tmp_path, monkeypatch):
+    docker = types.ModuleType("docker")
+    docker.from_env = lambda **k: None
+    monkeypatch.setitem(sys.modules, "docker", docker)
+    monkeypatch.setattr(S, "_renice", lambda *a: None)
+    monkeypatch.setattr(S, "check_pins", lambda: None)
+    monkeypatch.setattr(S, "wait_for_memory", lambda *a: None)
+    monkeypatch.setattr(S, "arm64_spec", lambda inst: inst)
+    monkeypatch.setattr(S, "eval_patch", lambda *a: {"completed": True, "resolved": True})
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "data.jsonl").write_text('{"instance_id": "i1"}\n')
+    (tmp_path / "ids.txt").write_text("i1\ni2\ni3\ni4\n")
+    (tmp_path / "o").mkdir()
+    (tmp_path / "o" / "results.jsonl").write_text(json.dumps(
+        {"instance_id": "i1", "repo": "r", "arm": "base", "exit_status": "Submitted", "patch": "x"}) + "\n")
+    S.main(["grade", "--out", "o", "--dataset", "data.jsonl", "--ids", "ids.txt"])
+    summary = json.loads((tmp_path / "o" / "summary.json").read_text())
+    assert (summary["n"], summary["n_ids"], summary["resolved_rate"]) == (1, 4, 0.25)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit, match="no such --ids file"):
+        S.main(["grade", "--out", "o", "--dataset", "data.jsonl", "--ids", "missing.txt"])
+
+
 # ---- end to end ------------------------------------------------------------------------------------------------------
 def _venv_ok():
     if not S.VENV_PY.exists():
