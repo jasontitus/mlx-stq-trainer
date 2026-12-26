@@ -195,7 +195,7 @@ class MlxPrefixWriter:
         kv_ratio = 2 if self.boundary <= 20 else 1
         for k in NAMES:
             expected_len = S // kv_ratio if k in ("kv0", "kv1") else S
-            if self.boundary <= 20 and k in ("kv0", "kv1") and arrays[k].shape == (1, S, 0):
+            if self.boundary == 20 and k in ("kv0", "kv1") and arrays[k].shape == (1, S, 0):
                 continue  # the STQ producers store them empty: layer 20 computes its own before anything reads them
             if tuple(arrays[k].shape[:2]) != (1, expected_len):
                 raise ValueError(

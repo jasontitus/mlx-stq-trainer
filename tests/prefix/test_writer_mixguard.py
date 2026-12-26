@@ -62,6 +62,10 @@ def test_boundary20_takes_half_length_or_empty_kv(tmp_path):
     for bad in (full["kv0"], np.zeros((1, S - 1, 0), dtype=np.uint16), full["kv0"][:, :S // 2 - 1]):
         with pytest.raises(ValueError, match="kv0 does not match"):
             w.put(toks, {**empty, "kv0": bad}, group_rows=[toks], engram_source={})
+    # layers 16-19 read layer 14's kv: at any other boundary an empty one is a mistake
+    w = _writer(tmp_path / "b16", binding={**BINDING, "boundary": 16})
+    with pytest.raises(ValueError, match="kv0 does not match"):
+        w.put(toks, empty, group_rows=[toks], engram_source={})
 
 
 def test_payload_readable_by_the_spec_reader_format(tmp_path):
