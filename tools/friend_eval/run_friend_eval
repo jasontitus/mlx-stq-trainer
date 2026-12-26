@@ -131,7 +131,7 @@ RAM_GB_DETECT=$(( (RAM_BYTES_DETECT + 536870912) / 1073741824 ))
 
 case "$QUANT" in
   auto)
-    if has_pack_files "$STQ_PACK"; then
+    if [ -n "$STQ_PACK" ]; then  # STQ_PACK_DIR: used whether or not there is a pack in it yet
       STQ_REPO="beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw"
       [[ "$STQ_PACK" == *"2.7bpw"* ]] && STQ_REPO="beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw"
     elif [ -n "$FOUND_270" ] && [ "$RAM_GB_DETECT" -ge 128 ]; then
