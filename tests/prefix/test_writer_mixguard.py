@@ -43,6 +43,27 @@ def test_receipt_records_producer_and_group_and_entry_is_immutable(tmp_path):
         w.put(toks[0], _state(37, seed=1), group_rows=toks, engram_source={"sidecar": "x"})
 
 
+def test_boundary20_takes_half_length_or_empty_kv(tmp_path):
+    """The MXFP4 producer writes kv0/kv1 at the compressed length S // 2, the STQ producers (mlx_b20_produce,
+    cpu_spec_produce_swap) write them empty, as [1, S, 0]. Both load as a boundary-20 entry."""
+    mx = pytest.importorskip("mlx.core")
+    from exl3_mlx.stqtrain import load_entry
+    b20 = {**BINDING, "boundary": 20}
+    S, toks = 37, np.arange(37)
+    full = _state(S)
+    half = {**full, "kv0": full["kv0"][:, :S // 2], "kv1": full["kv1"][:, :S // 2]}
+    empty = {**full, **{k: np.zeros((1, S, 0), dtype=full[k].dtype) for k in ("kv0", "kv1", "kv2", "kv3")}}
+    for name, st, width in (("half", half, 8), ("empty", empty, 0)):
+        p = _writer(tmp_path / name, binding=b20).put(toks, st, group_rows=[toks], engram_source={})
+        h, pre, state = load_entry(p, length=21, kv_ratio=2)
+        assert h.shape[0] == 21 and state["shared_kv"][0].shape == (21 // 2, width)
+        assert np.array_equal(np.array(h.view(mx.uint16)), st["h"][0, :21])
+    w = _writer(tmp_path / "bad", binding=b20)
+    for bad in (full["kv0"], np.zeros((1, S - 1, 0), dtype=np.uint16), full["kv0"][:, :S // 2 - 1]):
+        with pytest.raises(ValueError, match="kv0 does not match"):
+            w.put(toks, {**empty, "kv0": bad}, group_rows=[toks], engram_source={})
+
+
 def test_payload_readable_by_the_spec_reader_format(tmp_path):
     torch = pytest.importorskip("torch")
     from safetensors.torch import load_file
