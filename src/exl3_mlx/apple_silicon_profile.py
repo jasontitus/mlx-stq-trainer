@@ -9,9 +9,16 @@ from __future__ import annotations
 
 import os
 import platform
+import shutil
 import subprocess
+import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
+
+
+# Default for EXL3_QMM_DISK_CACHE_DIR: 8 converted layers of about 5.3 GB each (h128_affine3)
+DISK_CACHE_DIR = "~/Library/Caches/exl3_mlx/qmm"
+DISK_CACHE_GB = 45.0
 
 
 @dataclass(frozen=True)
@@ -77,6 +84,18 @@ def detect_apple_silicon_host() -> AppleSiliconHostProfile:
     )
 
 
+def default_disk_cache_dir() -> Path | None:
+    """The per-user cache directory for streamed expert banks, or None (with a note) if the disk has no room for them."""
+    qdir = Path(DISK_CACHE_DIR).expanduser()
+    parent = next(p for p in (qdir, *qdir.parents) if p.exists())
+    have = shutil.disk_usage(parent).free + sum(f.stat().st_size for f in qdir.glob("layer_*.safetensors"))
+    if have >= DISK_CACHE_GB * 1e9:
+        return qdir
+    print(f"[accel] expert streaming is off: {qdir} needs about {DISK_CACHE_GB:.0f} GB, {have / 1e9:.0f} GB there; the "
+          "8 non-core layers stay in host RAM. Set EXL3_QMM_DISK_CACHE_DIR to a directory on another disk.", file=sys.stderr)
+    return None
+
+
 def recommended_accel_env(
     *,
     total_moe_layers: int = 20,
@@ -121,6 +140,10 @@ def recommended_accel_env(
             qdir.mkdir(parents=True, exist_ok=True)
             (qdir / ".metadata_never_index").touch()
             env["EXL3_QMM_DISK_CACHE_DIR"] = str(qdir)
+        elif "EXL3_QMM_DISK_CACHE_DIR" in os.environ:  # the user's choice; empty = keep these layers in host RAM
+            env["EXL3_QMM_DISK_CACHE_DIR"] = os.environ["EXL3_QMM_DISK_CACHE_DIR"]
+        elif prof.total_ram_gb > 0 and (default_dir := default_disk_cache_dir()) is not None:
+            env["EXL3_QMM_DISK_CACHE_DIR"] = str(default_dir)
 
     if full_kl_teacher:
         env["EXL3_ANE_ASYNC_TEACHER"] = "w8"
