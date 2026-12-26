@@ -49,10 +49,31 @@ KIT_URL="https://github.com/jasontitus/dsv41-loop-eval/releases/latest/download/
 RAW_EVAL_URL="https://raw.githubusercontent.com/jasontitus/dsv41-loop-eval/main/run_friend_eval"
 RAW_GRADER_URL="https://raw.githubusercontent.com/jasontitus/dsv41-loop-eval/main/bench_data/lcb_eval.py"
 
+# True if $1 holds a whole model pack: config.json, every shard its index names, and no unfinished Hugging Face download.
+# config.json and the index arrive first, so alone they say nothing. (The same text in install_mac.sh and run_friend_eval.)
 has_pack_files() {
-  local d="$1"
-  [ -n "$d" ] && [ -d "$d" ] && { [ -f "$d/config.json" ] || [ -f "$d/model.safetensors.index.json" ]; }
+  local d="$1" f shards
+  [ -n "$d" ] && [ -f "$d/config.json" ] || return 1
+  [ -z "$(find "$d/.cache/huggingface/download" -name '*.incomplete' 2>/dev/null | head -n 1)" ] || return 1
+  if [ -f "$d/model.safetensors.index.json" ]; then
+    shards="$(grep -o '"[^"]*\.safetensors"' "$d/model.safetensors.index.json" | tr -d '"' | sort -u)"
+    [ -n "$shards" ] || return 1
+    while IFS= read -r f; do [ -s "$d/$f" ] || return 1; done <<< "$shards"
+    return 0
+  fi
+  for f in "$d"/*.safetensors; do [ -s "$f" ] && return 0; done
+  return 1
 }
+
+# What is left to download into $1 of $2 GiB
+gib_left() {
+  local have
+  have=$(du -skL "$1" 2>/dev/null | awk 'NR==1 {print int($1 / 1048576)}')
+  echo $(( $2 > ${have:-0} ? $2 - ${have:-0} : 0 ))
+}
+
+# Which repository is being downloaded into $1 (empty if none was started by these scripts)
+started_repo() { cat "$1/.stq-repo" 2>/dev/null || true; }
 
 find_existing_pack() {
   local repo_short="$1"
@@ -98,7 +119,8 @@ elif [ -n "$FOUND_175" ] && [ -z "$STQ_PACK" ]; then
   STQ_REPO="beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw"
   STQ_PACK="$FOUND_175"
 else
-  STQ_REPO="beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw"
+  STQ_REPO="$(started_repo "$STQ_PACK")"  # an unfinished download goes on with its own tier
+  STQ_REPO="${STQ_REPO:-beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw}"
   STQ_PACK="${STQ_PACK:-$HOME/.sushi/models/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw}"
 fi
 
@@ -207,13 +229,20 @@ if ! "$SBIN_CHECK" --version >/dev/null 2>&1; then
   exit 1
 fi
 
-# 5. Ensure STQ base pack is present (skip completely if already downloaded!)
+# 5. Ensure STQ base pack is present (skip completely if already downloaded; go on with an unfinished download)
 if has_pack_files "$STQ_PACK"; then
   echo "[dsv41-loop] Verified existing STQ weights at $STQ_PACK — skipping download!"
 else
   # Pre-flight free disk check: STQ-1.75bpw is ~309 GiB on disk (~120 GiB transformer + 189 GiB NVMe-streamed Engram tables)
   NEED_GIB=330
   [[ "$STQ_REPO" == *"2.7bpw"* ]] && NEED_GIB=450
+  STARTED="$(started_repo "$STQ_PACK")"
+  if [ -n "$STARTED" ] && [ "$STARTED" != "$STQ_REPO" ]; then
+    echo "ERROR: $STQ_PACK holds an unfinished download of $STARTED, not of $STQ_REPO." >&2
+    echo "       Use another STQ_PACK_DIR, or the QUANT it was started with." >&2
+    exit 1
+  fi
+  NEED_GIB="$(gib_left "$STQ_PACK" "$NEED_GIB")"
   CHECK_DIR="$STQ_PACK"
   while [ ! -d "$CHECK_DIR" ] && [ "$CHECK_DIR" != "/" ]; do
     CHECK_DIR="$(dirname "$CHECK_DIR")"
@@ -221,7 +250,7 @@ else
   FREE_KB=$(df -Pk "$CHECK_DIR" 2>/dev/null | awk 'NR==2 {print $4}')
   FREE_GIB=$(( ${FREE_KB:-0} / 1048576 ))
   if [ "$FREE_GIB" -lt "$NEED_GIB" ] && [ "${SKIP_DISK_CHECK:-0}" != "1" ]; then
-    echo "ERROR: Target drive ($CHECK_DIR) has ${FREE_GIB} GiB free, but $STQ_REPO requires ~${NEED_GIB} GiB on SSD" >&2
+    echo "ERROR: Target drive ($CHECK_DIR) has ${FREE_GIB} GiB free, but $STQ_REPO still needs ~${NEED_GIB} GiB on SSD" >&2
     echo "       (~120 GiB 1.75-bit weights + 189 GiB NVMe-streamed Engram lookup tables, which use 0 GB of RAM)." >&2
     echo "" >&2
     echo "       To store weights on an external Thunderbolt / USB4 NVMe SSD instead, re-run with:" >&2
@@ -255,11 +284,14 @@ else
       fi
     fi
     mkdir -p "$STQ_PACK"
+    echo "$STQ_REPO" > "$STQ_PACK/.stq-repo"
     "$VENV/bin/python" - "$STQ_REPO" "$STQ_PACK" <<'PY'
 import sys
 from huggingface_hub import snapshot_download
 snapshot_download(repo_id=sys.argv[1], local_dir=sys.argv[2], max_workers=8)
 PY
+    # all there: partial files that an earlier, interrupted download left are of no use any more
+    find "$STQ_PACK/.cache/huggingface/download" -name '*.incomplete' -delete 2>/dev/null || true
   fi
 fi
 

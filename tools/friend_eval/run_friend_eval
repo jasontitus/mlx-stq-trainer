@@ -53,10 +53,31 @@ STQ_PACK="${STQ_PACK_DIR:-}"
 STQ_REPO=""
 FP_REPO="deepseek-ai/DeepSeek-V4.1-Flash-1017"
 
+# True if $1 holds a whole model pack: config.json, every shard its index names, and no unfinished Hugging Face download.
+# config.json and the index arrive first, so alone they say nothing. (The same text in install_mac.sh and run_friend_eval.)
 has_pack_files() {
-  local d="$1"
-  [ -n "$d" ] && [ -d "$d" ] && { [ -f "$d/config.json" ] || [ -f "$d/model.safetensors.index.json" ]; }
+  local d="$1" f shards
+  [ -n "$d" ] && [ -f "$d/config.json" ] || return 1
+  [ -z "$(find "$d/.cache/huggingface/download" -name '*.incomplete' 2>/dev/null | head -n 1)" ] || return 1
+  if [ -f "$d/model.safetensors.index.json" ]; then
+    shards="$(grep -o '"[^"]*\.safetensors"' "$d/model.safetensors.index.json" | tr -d '"' | sort -u)"
+    [ -n "$shards" ] || return 1
+    while IFS= read -r f; do [ -s "$d/$f" ] || return 1; done <<< "$shards"
+    return 0
+  fi
+  for f in "$d"/*.safetensors; do [ -s "$f" ] && return 0; done
+  return 1
 }
+
+# What is left to download into $1 of $2 GiB
+gib_left() {
+  local have
+  have=$(du -skL "$1" 2>/dev/null | awk 'NR==1 {print int($1 / 1048576)}')
+  echo $(( $2 > ${have:-0} ? $2 - ${have:-0} : 0 ))
+}
+
+# Which repository is being downloaded into $1 (empty if none was started by these scripts)
+started_repo() { cat "$1/.stq-repo" 2>/dev/null || true; }
 
 find_existing_pack() {
   local repo_short="$1" cand
@@ -134,6 +155,7 @@ case "$QUANT" in
     if [ -n "$STQ_PACK" ]; then  # STQ_PACK_DIR: used whether or not there is a pack in it yet
       STQ_REPO="beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw"
       [[ "$STQ_PACK" == *"2.7bpw"* ]] && STQ_REPO="beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw"
+      [ -z "$(started_repo "$STQ_PACK")" ] || STQ_REPO="$(started_repo "$STQ_PACK")"
     elif [ -n "$FOUND_270" ] && [ "$RAM_GB_DETECT" -ge 128 ]; then
       STQ_REPO="beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw"
       STQ_PACK="$FOUND_270"
@@ -587,22 +609,31 @@ elif [ "$BACKEND" = "sushi" ]; then
   if ! has_pack_files "$STQ_PACK"; then
     NEED_GIB=330
     [[ "$STQ_REPO" == *"2.7bpw"* ]] && NEED_GIB=450
+    STARTED="$(started_repo "$STQ_PACK")"
+    if [ -n "$STARTED" ] && [ "$STARTED" != "$STQ_REPO" ]; then
+      echo "FATAL: $STQ_PACK holds an unfinished download of $STARTED, not of $STQ_REPO." >&2
+      echo "       Use another STQ_PACK_DIR, or the --quant it was started with." >&2
+      exit 3
+    fi
+    NEED_GIB="$(gib_left "$STQ_PACK" "$NEED_GIB")"
     CHECK_DIR="$STQ_PACK"
     while [ ! -d "$CHECK_DIR" ] && [ "$CHECK_DIR" != "/" ]; do CHECK_DIR="$(dirname "$CHECK_DIR")"; done
     FREE_KB=$(df -Pk "$CHECK_DIR" 2>/dev/null | awk 'NR==2 {print $4}')
     FREE_GIB=$(( ${FREE_KB:-0} / 1048576 ))
     if [ "$FREE_GIB" -lt "$NEED_GIB" ] && [ "${SKIP_DISK_CHECK:-0}" != "1" ]; then
-      echo "FATAL: $CHECK_DIR has ${FREE_GIB} GiB free, but $STQ_REPO requires ~${NEED_GIB} GiB on SSD" >&2
+      echo "FATAL: $CHECK_DIR has ${FREE_GIB} GiB free, but $STQ_REPO still needs ~${NEED_GIB} GiB on SSD" >&2
       echo "       (~120 GiB weights + 189 GiB NVMe-streamed Engram tables). Set STQ_PACK_DIR=/Volumes/<SSD>/dsv41-stq" >&2
       exit 3
     fi
     log "Downloading public STQ pack ($STQ_REPO -> $STQ_PACK)..."
     mkdir -p "$STQ_PACK"
+    echo "$STQ_REPO" > "$STQ_PACK/.stq-repo"
     "$PY" - "$STQ_REPO" "$STQ_PACK" <<'PY' || exit 3
 import sys
 from huggingface_hub import snapshot_download
 snapshot_download(repo_id=sys.argv[1], local_dir=sys.argv[2], max_workers=8)
 PY
+    find "$STQ_PACK/.cache/huggingface/download" -name '*.incomplete' -delete 2>/dev/null  # leftovers: all is there now
   fi
 
   check_out_dirs "" "$STQ_PACK"
@@ -756,12 +787,13 @@ else
     done
   fi
   if ! has_pack_files "$MODEL_DIR"; then
+    NEED_GIB="$(gib_left "$MODEL_DIR" 500)"
     CHECK_DIR="$MODEL_DIR"
     while [ ! -d "$CHECK_DIR" ] && [ "$CHECK_DIR" != "/" ]; do CHECK_DIR="$(dirname "$CHECK_DIR")"; done
     FREE_KB=$(df -Pk "$CHECK_DIR" 2>/dev/null | awk 'NR==2 {print $4}')
     FREE_GIB=$(( ${FREE_KB:-0} / 1048576 ))
-    if [ "$FREE_GIB" -lt 500 ] && [ "${SKIP_DISK_CHECK:-0}" != "1" ]; then
-      echo "FATAL: $CHECK_DIR has ${FREE_GIB} GiB free, but $FP_REPO requires ~500 GiB on disk." >&2
+    if [ "$FREE_GIB" -lt "$NEED_GIB" ] && [ "${SKIP_DISK_CHECK:-0}" != "1" ]; then
+      echo "FATAL: $CHECK_DIR has ${FREE_GIB} GiB free, but $FP_REPO still needs ~${NEED_GIB} GiB on disk." >&2
       echo "       Set HF_MODEL_DIR=/path/on/larger/nvme/DeepSeek-V4.1-Flash-1017 and re-run." >&2
       exit 4
     fi
@@ -772,6 +804,7 @@ import sys
 from huggingface_hub import snapshot_download
 snapshot_download(repo_id=sys.argv[1], local_dir=sys.argv[2], max_workers=12)
 PY
+    find "$MODEL_DIR/.cache/huggingface/download" -name '*.incomplete' -delete 2>/dev/null  # leftovers
   fi
 
   check_out_dirs "fullres_" "$MODEL_DIR"

@@ -68,3 +68,63 @@ def test_the_external_disk_command_reaches_the_installer(mac):
     for cmd in printed + readme:
         p = subprocess.run([BASH, "-c", re.sub("<YourDrive>", "Disk", cmd)], env=mac.env(), capture_output=True, text=True)
         assert p.stdout == "installer sees: /Volumes/Disk/dsv41-stq\n", cmd
+
+
+REPO = "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-"
+INDEX = '{"weight_map": {"a": "model-layer-00.safetensors", "b": "model-layer-01.safetensors", "c": "model-layer-00.safetensors"}}'
+
+
+def _partial(d):
+    d.mkdir(parents=True)
+    (d / "config.json").write_text("{}")
+    (d / "model.safetensors.index.json").write_text(INDEX)
+    (d / "model-layer-00.safetensors").write_text("x")
+
+
+def test_an_interrupted_download_goes_on_at_the_next_run(mac, tmp_path):
+    ssd = tmp_path / "ssd"
+    _partial(ssd)
+    default = mac.home / ".sushi" / "models" / f"{REPO}1.75bpw"
+    _partial(default)
+    for env, call in (({"STQ_PACK_DIR": ssd}, f"hf {REPO}1.75bpw {ssd}"), ({}, f"sushi pull {REPO}1.75bpw")):
+        rc, out = mac.install(**env)  # interrupted again
+        assert rc == 0 and mac.calls() == [call], out
+        rc, out = mac.install(GETS="model-layer-01.safetensors", **env)
+        assert rc == 0 and mac.calls() == [call], out
+        rc, out = mac.install(FREE_GIB=0, **env)  # all there: no download, no disk check
+        assert rc == 0 and mac.calls() == [] and "0 GB re-downloaded" in out, out
+
+
+def test_unfinished_hugging_face_files_and_packs_without_an_index(mac, tmp_path):
+    ssd = tmp_path / "ssd"
+    ssd.mkdir()
+    (ssd / "config.json").write_text("{}")
+    assert mac.install(STQ_PACK_DIR=ssd)[0] == 0 and len(mac.calls()) == 1  # config.json alone is not a pack
+    (ssd / "model-layer-00.safetensors").write_text("x")
+    left = ssd / ".cache" / "huggingface" / "download" / "engram" / "x.incomplete"
+    left.parent.mkdir(parents=True)
+    left.write_text("")
+    assert mac.install(STQ_PACK_DIR=ssd)[0] == 0 and len(mac.calls()) == 1
+    assert not left.exists()  # the download went through, so nothing of it is unfinished
+    assert mac.install(STQ_PACK_DIR=ssd)[0] == 0 and mac.calls() == []
+
+
+def test_a_resumed_download_keeps_its_tier_and_needs_only_the_rest_of_the_space(mac, tmp_path):
+    ssd = tmp_path / "ssd"
+    get = {"STQ_PACK_DIR": ssd, "GETS": "config.json"}
+    assert mac.install(QUANT="2.7bpw", FREE_GIB=440, **get)[0] == 1 and mac.calls() == []
+    assert mac.install(QUANT="2.7bpw", **get)[0] == 0 and mac.calls() == [f"hf {REPO}2.7bpw {ssd}"]
+    mac.stub("du", f'echo "$(( 300 * 1048576 )) {ssd}"')
+    rc, out = mac.install(FREE_GIB=149, **get)
+    assert rc == 1 and "still needs ~150 GiB" in out, out
+    rc, out = mac.install(FREE_GIB=151, **get)
+    assert rc == 0 and mac.calls() == [f"hf {REPO}2.7bpw {ssd}"], out
+    rc, out = mac.install(QUANT="1.75bpw", **get)
+    assert rc == 1 and mac.calls() == [] and "unfinished download of" in out, out
+
+
+def test_both_scripts_tell_a_whole_pack_in_the_same_way():
+    def text(f):
+        s = (FRIEND / f).read_text()
+        return s[s.index("# True if $1 holds"):s.index("find_existing_pack() {")]
+    assert text("install_mac.sh") == text("run_friend_eval")

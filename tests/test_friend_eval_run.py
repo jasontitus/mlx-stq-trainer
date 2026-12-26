@@ -114,3 +114,38 @@ def test_without_stq_pack_dir_an_existing_pack_is_found(mac):
     d = _pack(mac.home / ".sushi" / "models" / PACK_175)
     rc, out = mac.run("2", "--cd", "off")
     assert rc == 0 and mac.calls("hf") == [] and f"--model {d} " in mac.calls("server ")[0], out
+
+
+def test_interrupted_downloads_go_on_at_the_next_run(mac, tmp_path):
+    ssd = _pack(tmp_path / "ssd")
+    (ssd / "model-layer-00.safetensors").unlink()
+    want = [f"hf {PACK_175} {ssd}"]
+    rc, out = mac.run("2", "--cd", "off", STQ_PACK_DIR=ssd, GETS="model-layer-00.safetensors")
+    assert rc == 0 and mac.calls("hf") == want, out
+    rc, out = mac.run("2", "--cd", "off", STQ_PACK_DIR=ssd)
+    assert rc == 0 and mac.calls("hf") == want, out  # whole now
+    (ssd / "model-layer-00.safetensors").write_text("")
+    rc, out = mac.run("2", "--cd", "off", "--quant", "2.7bpw", STQ_PACK_DIR=ssd)
+    assert rc == 3 and mac.calls("hf") == want and f"unfinished download of {PACK_175}" in out, out
+
+
+@pytest.fixture
+def cuda(tmp_path):
+    if subprocess.run([BASH, "-c", 'set -u; a=(); : "${a[@]}"'], capture_output=True).returncode:
+        pytest.skip("the vLLM part runs on Linux only: bash 4.4 or newer")
+    m = Machine(tmp_path)
+    m.stub("nvidia-smi", "for i in 0 1 2 3; do echo $i; done")
+    m.stub("ray", 'echo "0.0/${RAY_GPUS:-0}.0 GPU"; [ -n "${RAY_GPUS:-}" ]')
+    m.stub("vllm", f'[ "$2" != --help ] || exit 0\n{SERVER}')
+    m.extra["HF_MODEL_DIR"] = tmp_path / "model"
+    m.extra["SERVER_LOG"] = "".join(f"dsv41_loop: bound weights on tp_rank={i} device=cuda:0\\n" for i in range(4))
+    return m
+
+
+def test_an_interrupted_full_precision_download_goes_on(cuda, tmp_path):
+    d = _pack(tmp_path / "model")
+    (d / "model-layer-00.safetensors").unlink()
+    rc, out = cuda.run("2", "--cd", "off", GETS="model-layer-00.safetensors")
+    assert rc == 0 and cuda.calls("hf") == [f"hf {FP_REPO} {d}"], out
+    rc, out = cuda.run("2", "--cd", "off")
+    assert rc == 0 and len(cuda.calls("hf")) == 1, out
