@@ -16,9 +16,10 @@ PACK_175 = "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw"
 FP_REPO = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
 # a server that is healthy while it runs; its log is $SERVER_LOG
 SERVER = '''echo "server $*" >> "$CALLS"
-trap 'rm -f "$UP"; echo "server stopped" >> "$CALLS"; exit 0' TERM
+for port in "$@"; do [ "${last:-}" != --port ] || break; last="$port"; done
+trap 'rm -f "$UP.$port"; echo "stopped server" >> "$CALLS"; exit 0' TERM
 printf '%b' "${SERVER_LOG:-}"
-touch "$UP"
+touch "$UP.$port"
 while :; do sleep 0.1; done'''
 GRADER = '''import os, sys, time
 a = dict(zip(sys.argv[1::2], sys.argv[2::2]))
@@ -50,7 +51,7 @@ class Machine:
         for d in (self.bin, tmp / "venv" / "bin"):
             d.mkdir(parents=True)
         self.stub("python", f'exec {sys.executable} "$@"', tmp / "venv" / "bin")
-        self.stub("curl", '[ -e "$UP" ]')
+        self.stub("curl", 'for u in "$@"; do :; done; u="${u#*://*:}"; [ -e "$UP.${u%%/*}" ]')
         self.stub("df", 'echo head; echo "disk 1 1 $(( ${FREE_GIB:-1000} * 1048576 )) 1% /"')
         self.extra = {"VIRTUAL_ENV": tmp / "venv", "PYTHONPATH": tmp / "lib", "CALLS": self.log, "UP": tmp / "up"}
 
@@ -73,6 +74,26 @@ class Machine:
             os.killpg(p.pid, signal.SIGKILL)
             raise
         return p.returncode, out
+
+    def signal_while_grading(self, sig, group, graders, *args, **env):
+        """Send sig once so many graders run -> (exit status, output, seconds until the script ended)."""
+        p = self.start(*args, GRADE_S="40", **env)
+        for _ in range(300):
+            if len(self.calls("grade")) == graders:
+                break
+            time.sleep(0.1)
+        time.sleep(0.3)
+        t0 = time.time()
+        (os.killpg if group else os.kill)(p.pid, sig)
+        try:
+            out = p.communicate(timeout=30)[0]
+        except subprocess.TimeoutExpired:
+            out = "still running"
+        finally:
+            left = subprocess.run(["ps", "-o", "args=", "-s", str(p.pid)], capture_output=True, text=True).stdout
+            subprocess.run(["pkill", "-KILL", "-s", str(p.pid)])  # its own session
+            p.communicate()
+        return p.returncode, out + left, time.time() - t0
 
     def calls(self, start=""):
         return [l for l in self.log.read_text().splitlines() if l.startswith(start)]
@@ -149,3 +170,63 @@ def test_an_interrupted_full_precision_download_goes_on(cuda, tmp_path):
     assert rc == 0 and cuda.calls("hf") == [f"hf {FP_REPO} {d}"], out
     rc, out = cuda.run("2", "--cd", "off")
     assert rc == 0 and len(cuda.calls("hf")) == 1, out
+
+
+SIGNALS = [(signal.SIGINT, True, 130), (signal.SIGTERM, False, 143), (signal.SIGHUP, False, 129)]
+
+
+@pytest.mark.parametrize("sig,group,want", SIGNALS)
+def test_a_signal_ends_the_run_and_not_only_the_cell(mac, tmp_path, sig, group, want):
+    """Ctrl-C reaches the whole foreground group; TERM and HUP here only the script."""
+    d = _pack(tmp_path / "pack")
+    rc, out, s = mac.signal_while_grading(sig, group, 1, "2-3", STQ_PACK_DIR=d)
+    assert rc == want and s < 15, out
+    assert len(mac.calls("server")) == len(mac.calls("stopped")) == len(mac.calls("grade")) == 1
+    assert "lcb_eval.py" not in out and "--serve" not in out
+
+
+def test_a_signal_also_stops_the_servers_of_parallel_cells(mac, tmp_path):
+    d = _pack(tmp_path / "pack")
+    rc, out, _ = mac.signal_while_grading(signal.SIGTERM, False, 2, "2-3", "--workers", "2", STQ_PACK_DIR=d)
+    assert rc == 143 and len(mac.calls("server")) == len(mac.calls("stopped")) == 2, out
+    assert "lcb_eval.py" not in out and "--serve" not in out
+
+
+def test_parallel_cells_run_to_the_end(mac, tmp_path):
+    rc, out = mac.run("2-3", "--workers", "2", STQ_PACK_DIR=_pack(tmp_path / "pack"))
+    assert rc == 0 and len(mac.calls("grade")) == len(mac.calls("stopped")) == 4, out
+
+
+@pytest.mark.parametrize("sig,group,want", SIGNALS)
+def test_a_signal_ends_a_vllm_run(cuda, tmp_path, sig, group, want):
+    _pack(tmp_path / "model")
+    rc, out, s = cuda.signal_while_grading(sig, group, 1, "2-3")
+    assert rc == want and s < 15 and len(cuda.calls("server")) == len(cuda.calls("stopped")) == 1, out
+
+
+FULLRES = SCRIPT.parent.parent.parent / "vllm_loop" / "scripts" / "run_vllm_fullres_eval.sh"
+
+
+@pytest.fixture
+def fullres(cuda, tmp_path):
+    """The same node for vllm_loop/scripts/run_vllm_fullres_eval.sh."""
+    w = tmp_path / "w"
+    (w / "bundle").mkdir(parents=True)
+    (w / "bundle" / "lcb_eval.py").write_text(GRADER)
+    cuda.stub("nvidia-smi", 'case "$*" in *index*) seq 0 3 ;; *memory.total*nounits*) echo 95000 ;; *) echo GPU ;; esac')
+    cuda.stub("python", f'[ "$1" != - ] || {{ cat > /dev/null; exit 0; }}\nexec {sys.executable} "$@"')
+    shutil.copy(FULLRES, cuda.kit / "run_friend_eval")  # what start() runs
+    cuda.extra.update(W=w, M=tmp_path / "model", LIBRARY_PATH="", LD_LIBRARY_PATH="")
+    return cuda
+
+
+def test_fullres_eval_runs_all_arms(fullres):
+    rc, out = fullres.run()
+    assert rc == 0 and len(fullres.calls("grade")) == len(fullres.calls("stopped")) == 4, out
+
+
+@pytest.mark.parametrize("sig,group,want", SIGNALS)
+def test_a_signal_ends_the_fullres_eval(fullres, sig, group, want):
+    rc, out, s = fullres.signal_while_grading(sig, group, 1)
+    assert rc == want and s < 15 and len(fullres.calls("server")) == len(fullres.calls("stopped")) == 1, out
+    assert "lcb_eval.py" not in out

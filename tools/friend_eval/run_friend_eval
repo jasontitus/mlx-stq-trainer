@@ -15,17 +15,46 @@ RELEASE_URL="https://github.com/jasontitus/dsv41-loop-eval/releases/latest/downl
 
 # Top-level process tracking & clean signal teardown (prevents orphaned 130GB sushi / 400GB vLLM servers!)
 ACTIVE_PIDS=()
+CLEANUP_S=20
 cleanup() {
-  local p
+  local p i alive
+  trap '' INT TERM HUP  # a second Ctrl-C must not cut this short
   for p in "${ACTIVE_PIDS[@]:-}"; do
-    [ -n "$p" ] && kill -0 "$p" 2>/dev/null && kill -TERM "$p" 2>/dev/null || true
+    [ -n "$p" ] && kill -TERM "$p" 2>/dev/null || true
   done
-  sleep 1
+  for ((i = 0; i < CLEANUP_S; i++)); do
+    alive=0
+    for p in "${ACTIVE_PIDS[@]:-}"; do [ -n "$p" ] && kill -0 "$p" 2>/dev/null && alive=1; done
+    [ "$alive" = 1 ] || return 0
+    sleep 1
+  done
   for p in "${ACTIVE_PIDS[@]:-}"; do
-    [ -n "$p" ] && kill -0 "$p" 2>/dev/null && kill -KILL "$p" 2>/dev/null || true
+    [ -n "$p" ] && kill -KILL "$p" 2>/dev/null || true
   done
 }
-trap cleanup EXIT INT TERM HUP
+# A signal ends the whole run, not only the current cell: exit, and let the EXIT trap clean up
+arm_traps() {
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+}
+arm_traps
+
+# Run the grader so that a signal is handled at once: the shell delays its traps until a foreground command ends
+grade() {
+  "$PY" "$LCB_EVAL" "$@" &
+  local pid=$! rc
+  ACTIVE_PIDS+=("$pid")
+  wait "$pid"; rc=$?
+  drop_pid "$pid"
+  return "$rc"
+}
+drop_pid() {  # it has ended: never signal its number again
+  local p keep=()
+  for p in "${ACTIVE_PIDS[@]:-}"; do [ -z "$p" ] || [ "$p" = "$1" ] || keep+=("$p"); done
+  ACTIVE_PIDS=(${keep[@]+"${keep[@]}"})
+}
 
 RANGE="2-3"
 if [ $# -gt 0 ] && [[ "$1" != --* ]]; then
@@ -539,13 +568,13 @@ if [ "$BACKEND" = "endpoint" ]; then
     mkdir -p "$out_dir"
     log "Evaluating live endpoint $EP_URL [$arm_name] (effort=$eff, suite=$SUITE, concurrency=$EP_CONC)..."
     t0=$(date +%s)
-    "$PY" "$LCB_EVAL" --server "$EP_URL" ${API_BASE_FLAG[@]+"${API_BASE_FLAG[@]}"} --problems "$PROBS" --ids "$ACTIVE_IDS_FILE" \
+    grade --server "$EP_URL" ${API_BASE_FLAG[@]+"${API_BASE_FLAG[@]}"} --problems "$PROBS" --ids "$ACTIVE_IDS_FILE" \
       --arm "$arm_name" --effort "$eff" --max-tokens "$MAX_TOKENS" --concurrency "$EP_CONC" \
       --request-timeout 10800 --retries 2 --out "$out_dir"
     rc=$?
     if [ "$rc" = 3 ]; then
       log "Retrying incomplete items for $arm_name..."
-      "$PY" "$LCB_EVAL" --server "$EP_URL" ${API_BASE_FLAG[@]+"${API_BASE_FLAG[@]}"} --problems "$PROBS" --ids "$ACTIVE_IDS_FILE" \
+      grade --server "$EP_URL" ${API_BASE_FLAG[@]+"${API_BASE_FLAG[@]}"} --problems "$PROBS" --ids "$ACTIVE_IDS_FILE" \
         --arm "$arm_name" --effort "$eff" --max-tokens "$MAX_TOKENS" --concurrency "$EP_CONC" \
         --request-timeout 10800 --retries 2 --out "$out_dir"
       rc=$?
@@ -698,12 +727,12 @@ PY
       local eff_dir="$OUT_ROOT/$eff_arm"
       mkdir -p "$eff_dir"
       local t0=$(date +%s)
-      "$PY" "$LCB_EVAL" --server "http://127.0.0.1:$port" --problems "$PROBS" --ids "$ACTIVE_IDS_FILE" \
+      grade --server "http://127.0.0.1:$port" --problems "$PROBS" --ids "$ACTIVE_IDS_FILE" \
         --arm "$eff_arm" --effort "$eff" --max-tokens "$MAX_TOKENS" --retries 3 --out "$eff_dir"
       local rc=$?
       if [ "$rc" = 3 ] && kill -0 "$spid" 2>/dev/null; then
         log "[port $port] Retrying transient incomplete items in $eff_arm..."
-        "$PY" "$LCB_EVAL" --server "http://127.0.0.1:$port" --problems "$PROBS" --ids "$ACTIVE_IDS_FILE" \
+        grade --server "http://127.0.0.1:$port" --problems "$PROBS" --ids "$ACTIVE_IDS_FILE" \
           --arm "$eff_arm" --effort "$eff" --max-tokens "$MAX_TOKENS" --retries 2 --out "$eff_dir"
         rc=$?
       fi
@@ -715,7 +744,17 @@ PY
 
     kill -TERM "$spid" 2>/dev/null || true
     wait "$spid" 2>/dev/null || true
+    drop_pid "$spid"
     return $worst_rc
+  }
+
+  # In a background subshell, which has neither our traps nor our list: it stops its own server and grader, in less time
+  # than we give it
+  run_cell_apart() {
+    ACTIVE_PIDS=()
+    CLEANUP_S=15
+    arm_traps
+    run_sushi_cell "$@"
   }
 
   idx=0
@@ -725,9 +764,10 @@ PY
       idx=$(( idx + 1 ))
     else
       log "Launching 2 cells in parallel: ${CELLS[$idx]} & ${CELLS[$((idx+1))]}"
-      run_sushi_cell "${CELLS[$idx]}" 11435 & p1=$!; ACTIVE_PIDS+=("$p1")
-      run_sushi_cell "${CELLS[$((idx+1))]}" 11455 & p2=$!; ACTIVE_PIDS+=("$p2")
+      run_cell_apart "${CELLS[$idx]}" 11435 & p1=$!; ACTIVE_PIDS+=("$p1")
+      run_cell_apart "${CELLS[$((idx+1))]}" 11455 & p2=$!; ACTIVE_PIDS+=("$p2")
       wait "$p1"; wait "$p2"
+      drop_pid "$p1"; drop_pid "$p2"
       idx=$(( idx + 2 ))
     fi
     summarize_progress
@@ -883,13 +923,13 @@ PY
       eff_dir="$OUT_ROOT/$eff_arm"
       mkdir -p "$eff_dir"
       t0=$(date +%s)
-      "$PY" "$LCB_EVAL" --server "http://127.0.0.1:$port" --problems "$PROBS" --ids "$ACTIVE_IDS_FILE" \
+      grade --server "http://127.0.0.1:$port" --problems "$PROBS" --ids "$ACTIVE_IDS_FILE" \
         --arm "$eff_arm" --effort "$eff" --max-tokens "$MAX_TOKENS" --concurrency "$VLLM_CONC" \
         --request-timeout 10800 --retries 2 --out "$eff_dir"
       rc=$?
       if [ "$rc" = 3 ] && kill -0 "$spid" 2>/dev/null; then
         log "Retrying incomplete items for $eff_arm..."
-        "$PY" "$LCB_EVAL" --server "http://127.0.0.1:$port" --problems "$PROBS" --ids "$ACTIVE_IDS_FILE" \
+        grade --server "http://127.0.0.1:$port" --problems "$PROBS" --ids "$ACTIVE_IDS_FILE" \
           --arm "$eff_arm" --effort "$eff" --max-tokens "$MAX_TOKENS" --concurrency "$VLLM_CONC" \
           --request-timeout 10800 --retries 2 --out "$eff_dir"
         rc=$?
@@ -903,6 +943,7 @@ PY
     for _ in $(seq 1 20); do kill -0 "$spid" 2>/dev/null || break; sleep 1; done
     kill -KILL "$spid" 2>/dev/null || true
     wait "$spid" 2>/dev/null || true
+    drop_pid "$spid"
     summarize_progress
   done
 fi

@@ -16,6 +16,7 @@ PROBLEMS=${PROBLEMS:-$W/bundle/problems_subset.jsonl}
 CAP_MIN=${CAP_MIN:-120}
 T_START=$(date +%s)
 SRV_PID=
+GRADE_PID=
 
 log() { echo "$(date '+%F %T') [vllm-eval] $*"; }
 stop_server() {
@@ -27,7 +28,16 @@ stop_server() {
   fi
   SRV_PID=
 }
-trap stop_server EXIT INT TERM HUP
+# A signal ends the whole run, not only the current arm: exit, and let the EXIT trap clean up
+on_exit() {
+  trap '' INT TERM HUP
+  [ -z "$GRADE_PID" ] || kill -TERM "$GRADE_PID" 2>/dev/null || true
+  stop_server
+}
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 mkdir -p "$R/logs"
 
@@ -302,7 +312,10 @@ run_arm() {
   local t0=$(date +%s)
   python "$W/bundle/lcb_eval.py" --server http://127.0.0.1:8000 --problems "$PROBLEMS" \
     --ids "$ALL_IDS" --arm "$arm_tag" --effort high --max-tokens 32768 --concurrency "$CONCURRENCY" --retries 2 \
-    --out "$R/$arm_tag"
+    --out "$R/$arm_tag" &
+  GRADE_PID=$!  # in the background: the shell delays its traps until a foreground command ends
+  wait "$GRADE_PID"
+  GRADE_PID=
   slice_subsets "$R/$arm_tag" "$arm_tag" "$(( $(date +%s) - t0 ))"
 }
 
