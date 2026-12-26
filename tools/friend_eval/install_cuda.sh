@@ -9,7 +9,7 @@
 #   - 8x >=80 GB GPUs (8x H100 80GB) at TP=8
 #   - 4x or 8x Merged NVIDIA DGX Sparks (128GB unified LPDDR5x over 200GbE + Ray)
 #
-# Options (via env vars):
+# Options (via env vars; with the pipe above, set them on bash's side: curl ... | NAME=value bash):
 #   INSTALL_DIR=~/.dsv41-loop   Where adapters + vllm_loop plugin are unpacked
 #   HF_MODEL_DIR=/path          Optional local directory of deepseek-ai/DeepSeek-V4.1-Flash-1017
 #   TP=auto|4|8                 Tensor-parallel degree (default: auto from Ray or nvidia-smi)

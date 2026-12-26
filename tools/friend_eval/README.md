@@ -42,7 +42,7 @@ curl -fsSL https://raw.githubusercontent.com/jasontitus/dsv41-loop-eval/main/ins
 - **Zero Re-Downloading:** Automatically detects and reuses any existing `STQ-1.75bpw` or `STQ-2.7bpw` pack in `~/.sushi/models/beamster/...`, `~/.sushi/models/...`, `~/.cache/huggingface/hub/...`, or custom `STQ_PACK_DIR=/path` with **`0 GB` re-downloaded**.
 - **Disk Footprint & External SSD Support:** If weights aren't cached yet, `STQ-1.75bpw` needs **`~330 GiB` free on NVMe** (`~120 GiB` `1.75-bit` transformer + `189 GiB` NVMe-streamed Engram lookup tables, which use `0 GB` of RAM; `~450 GiB` for `STQ-2.7bpw`). On `512 GB`-SSD laptops, store weights on an external Thunderbolt/USB4 SSD via:
   ```bash
-  STQ_PACK_DIR=/Volumes/<YourDrive>/dsv41-stq curl -fsSL https://raw.githubusercontent.com/jasontitus/dsv41-loop-eval/main/install_mac.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/jasontitus/dsv41-loop-eval/main/install_mac.sh | STQ_PACK_DIR=/Volumes/<YourDrive>/dsv41-stq bash
   ```
 
 ---

@@ -4,7 +4,7 @@
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/jasontitus/dsv41-loop-eval/main/install_mac.sh | bash
 #
-# Options (via env vars):
+# Options (via env vars; with the pipe above, set them on bash's side: curl ... | NAME=value bash):
 #   QUANT=auto|1.75bpw|2.7bpw  STQ pack tier (default: auto — reuses existing pack if found, else 1.75bpw)
 #   STQ_PACK_DIR=/path         Custom directory for STQ weights (e.g. external Thunderbolt/USB4 SSD)
 #   INSTALL_DIR=/path          Install location for adapter + sushi binary (default: ~/.dsv41-loop)
@@ -225,7 +225,7 @@ else
     echo "       (~120 GiB 1.75-bit weights + 189 GiB NVMe-streamed Engram lookup tables, which use 0 GB of RAM)." >&2
     echo "" >&2
     echo "       To store weights on an external Thunderbolt / USB4 NVMe SSD instead, re-run with:" >&2
-    echo "       STQ_PACK_DIR=/Volumes/<YourDrive>/dsv41-stq curl -fsSL https://raw.githubusercontent.com/jasontitus/dsv41-loop-eval/main/install_mac.sh | bash" >&2
+    echo "       curl -fsSL https://raw.githubusercontent.com/jasontitus/dsv41-loop-eval/main/install_mac.sh | STQ_PACK_DIR=/Volumes/<YourDrive>/dsv41-stq bash" >&2
     exit 1
   fi
 
