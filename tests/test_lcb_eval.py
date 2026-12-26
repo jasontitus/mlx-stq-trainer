@@ -125,7 +125,7 @@ def test_model_code_is_cut_off_from_the_terminal(kind, monkeypatch):
 
 def test_no_sandbox_refuses_instead_of_grading(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv(E.ALLOW_ENV)
-    monkeypatch.setattr(E, "sandbox_kind", lambda: None)
+    monkeypatch.setattr(E, "sandbox_kind", lambda *a: None)
     monkeypatch.setattr(E, "chat", lambda *a: pytest.fail("a request was sent"))
     with pytest.raises(E.SandboxUnavailable, match="--allow-unsandboxed"):  # and not a failed answer
         E.grade_livecodebench(_stdin_item(), ADD)

@@ -111,34 +111,52 @@ def _clean_env():
     return {k: os.environ[k] for k in ENV_KEEP if k in os.environ}
 
 
+# writes inside its workspace, tries to write next to it
+_TRIAL = """import sys
+if sys.argv[1:]:
+    open('inside', 'w').close()
+    try: open(sys.argv[1], 'w').close()
+    except OSError: pass
+print(6 * 7)"""
+
+
 @functools.lru_cache(maxsize=None)
-def _probe():
+def _probe(workspace=False):
     """(the sandbox that runs a trivial program here or None, why not). The trial matters: a sandbox that cannot start
-    (no user namespaces in a container, say) would otherwise score every answer as wrong."""
+    (no user namespaces in a container, say) would otherwise score every answer as wrong. workspace: the form with a
+    writable workspace, a profile of its own on macOS; the program must be able to write there and not beside it."""
     kind = "sandbox-exec" if sys.platform == "darwin" else "bwrap"
-    try:
-        p = subprocess.run(_sandbox_argv(kind, [sys.executable, "-c", "print(6 * 7)"]), capture_output=True, text=True,
-                           timeout=60, env=_clean_env())
-    except (OSError, subprocess.SubprocessError) as e:
-        return None, str(e)
-    if p.returncode == 0 and p.stdout.strip() == "42":
-        return kind, ""
-    return None, f"{kind} failed: {p.stderr.strip()[-300:]}"
+    with tempfile.TemporaryDirectory() as td:
+        ws, beside = Path(td) / "ws", Path(td).resolve() / "beside"
+        ws.mkdir()
+        try:
+            p = subprocess.run(_sandbox_argv(kind, [sys.executable, "-c", _TRIAL, *([str(beside)] if workspace else [])],
+                                             work=ws if workspace else None),
+                               capture_output=True, text=True, timeout=60, env=_clean_env(), cwd=ws,
+                               stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError) as e:
+            return None, str(e)
+        if beside.exists():
+            return None, f"{kind} let a program write outside its workspace"
+        if p.returncode == 0 and p.stdout.strip() == "42" and (ws / "inside").exists() == workspace:
+            return kind, ""
+        return None, f"{kind} failed: {p.stderr.strip()[-300:]}"
 
 
-def sandbox_kind():
+def sandbox_kind(workspace=False):
     """'sandbox-exec' (macOS) or 'bwrap' when it works on this machine, else None."""
-    return _probe()[0]
+    return _probe(workspace)[0]
 
 
-def require_sandbox(allow_unsandboxed=False):
-    """Call before any work: the sandbox's name, or 'none' with a warning when the operator allowed that; else stop."""
+def require_sandbox(allow_unsandboxed=False, workspace=False):
+    """Call before any work: the sandbox's name, or 'none' with a warning when the operator allowed that; else stop.
+    workspace: for programs that will run with one (run_untrusted(work=...))."""
     if allow_unsandboxed:
         os.environ[ALLOW_ENV] = "1"
-    kind = sandbox_kind()
+    kind = sandbox_kind(workspace)
     if kind is None and os.environ.get(ALLOW_ENV) != "1":
         raise SandboxUnavailable(
-            f"no working sandbox for generated code [{_probe()[1]}] (macOS: sandbox-exec; Linux: install bubblewrap, and allow user "
+            f"no working sandbox for generated code [{_probe(workspace)[1]}] (macOS: sandbox-exec; Linux: install bubblewrap, and allow user "
             f"namespaces if this is a container). --allow-unsandboxed or {ALLOW_ENV}=1 runs it anyway, with your "
             "files and network open to it: only on a throwaway machine that holds no credentials.")
     if kind is None:
@@ -148,9 +166,9 @@ def require_sandbox(allow_unsandboxed=False):
 
 def run_untrusted(argv, *, read=(), work=None, **kw):
     """subprocess.run for generated code: sandboxed (see _sandbox_argv), never with our environment or terminal."""
-    kind = sandbox_kind()
+    kind = sandbox_kind(work is not None)
     if kind is None and os.environ.get(ALLOW_ENV) != "1":
-        require_sandbox()  # raises
+        require_sandbox(workspace=work is not None)  # raises
     if work is not None:
         kw["cwd"] = str(work)
     if "input" not in kw:

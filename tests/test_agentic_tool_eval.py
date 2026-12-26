@@ -13,7 +13,7 @@ import agentic_tool_eval as A  # noqa: E402
 import lcb_eval  # noqa: E402
 
 pytestmark = pytest.mark.usefixtures("trusted_programs")
-needs_sandbox = pytest.mark.skipif(lcb_eval.sandbox_kind() is None, reason="no working sandbox here")
+needs_sandbox = pytest.mark.skipif(lcb_eval.sandbox_kind(True) is None, reason="no working sandbox here")
 
 
 def _ws(tmp_path, body, name="ws"):
@@ -66,9 +66,33 @@ def test_file_tools_do_not_follow_what_tested_code_left_behind(tmp_path):
         assert A._exec_tool(ws, {"tool": "read_file", "path": name})[0].startswith("ERROR")
 
 
+@pytest.mark.parametrize("wrong,why", [("fails", "failed: bad profile"), ("open", "write outside its workspace")])
+def test_a_wrong_workspace_profile_stops_the_run(wrong, why, tmp_path, monkeypatch):
+    """The workspace has a sandbox profile of its own on macOS. One that does not start would score every task as
+    failed, one that confines nothing would go unnoticed: both must stop the tool although the plain profile works."""
+    def argv(kind, argv, read=(), work=None):
+        if work is not None and wrong == "fails":
+            return [sys.executable, "-c", "import sys; sys.exit('bad profile')"]
+        return list(argv)
+    monkeypatch.setattr(lcb_eval, "_sandbox_argv", argv)
+    monkeypatch.delenv(lcb_eval.ALLOW_ENV)
+    monkeypatch.setattr(A, "_chat_request", lambda *a, **k: pytest.fail("a request was sent"))
+    monkeypatch.setattr(sys, "argv", ["x", "--out", str(tmp_path / "o")])
+    lcb_eval._probe.cache_clear()
+    try:
+        lcb_eval.require_sandbox()  # LiveCodeBench is not affected
+        with pytest.raises(SystemExit, match=why):
+            A.main()
+        with pytest.raises(SystemExit, match=why):
+            lcb_eval.run_untrusted(["true"], work=tmp_path)
+    finally:
+        lcb_eval._probe.cache_clear()
+    assert not (tmp_path / "o").exists()
+
+
 def test_without_a_sandbox_no_task_starts(tmp_path, monkeypatch):
     monkeypatch.delenv(lcb_eval.ALLOW_ENV)
-    monkeypatch.setattr(lcb_eval, "sandbox_kind", lambda: None)
+    monkeypatch.setattr(lcb_eval, "sandbox_kind", lambda *a: None)
     monkeypatch.setattr(A, "_chat_request", lambda *a, **k: pytest.fail("a request was sent"))
     monkeypatch.setattr(sys, "argv", ["x", "--out", str(tmp_path / "o")])
     with pytest.raises(SystemExit, match="no working sandbox"):

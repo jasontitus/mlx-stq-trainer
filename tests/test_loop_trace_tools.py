@@ -47,7 +47,7 @@ def test_without_a_sandbox_the_tool_does_not_start(tool, args, tmp_path, monkeyp
     import lcb_eval
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv(ALLOW_ENV)
-    monkeypatch.setattr(lcb_eval, "sandbox_kind", lambda: None)
+    monkeypatch.setattr(lcb_eval, "sandbox_kind", lambda *a: None)
     monkeypatch.setenv("DEEPINFRA_API_KEY", "not-a-real-key")
     (tmp_path / "p.jsonl").write_text(json.dumps({"id": "a"}) + "\n")
     monkeypatch.setattr(sys, "argv", ["tool", *args])

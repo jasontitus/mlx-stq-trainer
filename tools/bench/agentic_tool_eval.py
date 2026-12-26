@@ -2336,7 +2336,7 @@ def main() -> None:
     ap.add_argument("--allow-unsandboxed", action="store_true", help="run the model's code even where no sandbox works: "
                     "it can then read your files and use the network")
     args = ap.parse_args()
-    sandbox = require_sandbox(args.allow_unsandboxed)
+    sandbox = require_sandbox(args.allow_unsandboxed, workspace=True)
 
     if args.self_test:
         self_test()
