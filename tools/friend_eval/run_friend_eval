@@ -857,10 +857,12 @@ PY
     log "Starting Full-Precision vLLM [$arm_name] on port $port (TP=$VLLM_TP ${EXTRA_DIST[*]:-local}, depth=$d, omega=$om, engram=$ENGRAM_CFG)..."
 
     # CRITICAL: VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY ensures Ray copies DSV41_LOOP_* & CUDA_HOME to all remote Spark workers!
+    # RAY_DEDUP_LOGS=0: otherwise Ray folds the ranks' "bound weights" lines, which the check below counts, into one.
     unset PYTORCH_CUDA_ALLOC_CONF
     env \
       VLLM_ENGINE_READY_TIMEOUT_S=3600 \
       VLLM_USE_RUST_FRONTEND=1 \
+      RAY_DEDUP_LOGS=0 \
       VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY="DSV41_LOOP_,CUDA_,NCCL_,GLOO_,TP_,TORCH_,FLASHINFER_" \
       VLLM_RAY_EXTRA_ENV_VARS_TO_COPY="DSV41_LOOP_DIR,DSV41_LOOP_DEPTH,DSV41_LOOP_ZERO,DSV41_LOOP_CD_OMEGA,DSV41_LOOP_CD_REF,DSV41_LOOP_ANCHOR_ONLY,CUDA_HOME,CUDA_PATH,LIBRARY_PATH,LD_LIBRARY_PATH,PATH" \
       DSV41_LOOP_DIR="$CKPT_DIR" \
@@ -904,8 +906,7 @@ PY
 
     # Verify all TP ranks actually bound the dsv41_loop adapter when depth > 1 (zero chance of silent stock T=1 fallback!)
     if [ "$d" -gt 1 ]; then
-      bound_cnt=$(grep -c "dsv41_loop: bound weights on tp_rank=" "$out_dir/vllm.log" 2>/dev/null || true)
-      bound_cnt="${bound_cnt:-0}"
+      bound_cnt=$({ grep -o "dsv41_loop: bound weights on tp_rank=[0-9]*" "$out_dir/vllm.log" 2>/dev/null || true; } | sort -u | wc -l | tr -d ' ')
       if [ "$bound_cnt" -lt "$VLLM_TP" ]; then
         log "FATAL: Expected $VLLM_TP TP ranks to bind dsv41_loop weights, but saw $bound_cnt in $out_dir/vllm.log!"
         grep "dsv41_loop" "$out_dir/vllm.log" || true

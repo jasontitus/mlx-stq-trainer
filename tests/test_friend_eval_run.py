@@ -204,6 +204,27 @@ def test_a_signal_ends_a_vllm_run(cuda, tmp_path, sig, group, want):
     assert rc == want and s < 15 and len(cuda.calls("server")) == len(cuda.calls("stopped")) == 1, out
 
 
+# vLLM on a Ray cluster: like Ray's driver, folds lines that differ only in numbers unless RAY_DEDUP_LOGS=0
+RAY_LOG = """if [ "${RAY_DEDUP_LOGS:-1}" = 0 ]; then for i in ${RANKS:-0 1 2 3}; do echo "(RayWorkerWrapper pid=7$i) dsv41_loop: bound weights on tp_rank=$i device=cuda:0"; done
+else echo "(RayWorkerWrapper pid=70) dsv41_loop: bound weights on tp_rank=0 device=cuda:0"
+echo "(RayWorkerWrapper pid=71) dsv41_loop: bound weights on tp_rank=1 device=cuda:0 [repeated 3x across cluster]"; fi
+"""
+
+
+def _on_ray(m):
+    m.stub("vllm", f'[ "$2" != --help ] || exit 0\n{RAY_LOG}{SERVER}')
+    m.extra.update(SERVER_LOG="", RAY_GPUS="4")
+
+
+def test_ranks_are_counted_on_a_ray_cluster(cuda, tmp_path):
+    _on_ray(cuda)
+    _pack(tmp_path / "model")
+    rc, out = cuda.run("2", "--cd", "off")
+    assert rc == 0 and "Verified all 4/4 TP ranks" in out and "--distributed-executor-backend ray" in cuda.calls("server")[0], out
+    rc, out = cuda.run("2", "--cd", "off", RANKS="0 1 2 2")  # one rank twice is not two ranks
+    assert rc == 6 and "saw 3 in" in out, out
+
+
 FULLRES = SCRIPT.parent.parent.parent / "vllm_loop" / "scripts" / "run_vllm_fullres_eval.sh"
 
 
@@ -230,3 +251,11 @@ def test_a_signal_ends_the_fullres_eval(fullres, sig, group, want):
     rc, out, s = fullres.signal_while_grading(sig, group, 1)
     assert rc == want and s < 15 and len(fullres.calls("server")) == len(fullres.calls("stopped")) == 1, out
     assert "lcb_eval.py" not in out
+
+
+def test_fullres_eval_counts_the_ranks_on_a_ray_cluster(fullres):
+    _on_ray(fullres)
+    rc, out = fullres.run()
+    assert rc == 0 and out.count("Verified all 4/4 TP ranks") == 4, out
+    rc, out = fullres.run(RANKS="0 1 2 2")
+    assert rc != 0 and "saw 3!" in out, out

@@ -81,6 +81,7 @@ fi
 
 export VLLM_ENGINE_READY_TIMEOUT_S=3600
 export VLLM_USE_RUST_FRONTEND=1
+export RAY_DEDUP_LOGS=0  # else Ray folds the ranks' "bound weights" lines, which start_server counts, into one
 unset PYTORCH_CUDA_ALLOC_CONF
 export NCCL_BUFFSIZE=1048576
 export NCCL_NVLS_ENABLE=0
@@ -204,8 +205,7 @@ start_server() {
       log "vLLM server [$tag] READY in $((i*2))s"
       if [ "$depth" -gt 1 ]; then
         local bound_cnt
-        bound_cnt=$(grep -c "dsv41_loop: bound weights on tp_rank=" "$R/logs/vllm_${tag}.log" 2>/dev/null || true)
-        bound_cnt="${bound_cnt:-0}"
+        bound_cnt=$({ grep -o "dsv41_loop: bound weights on tp_rank=[0-9]*" "$R/logs/vllm_${tag}.log" 2>/dev/null || true; } | sort -u | wc -l | tr -d ' ')
         if [ "$bound_cnt" -lt "$NGPU" ]; then
           log "FATAL: Expected $NGPU TP ranks to bind dsv41_loop weights, saw $bound_cnt!"
           grep "dsv41_loop" "$R/logs/vllm_${tag}.log" || true
