@@ -53,7 +53,7 @@ Before calling the teacher model, `loop_build_r5_prompts.py` builds a candidate 
 1. **`stdin_stdout` (Competitive Coding):** Runs extracted Python code against every sample test case; requires exit code `0` and exact line/token match (`1e-6` relative/absolute tolerance on float-formatted outputs, exact match on integers and strings).
 2. **`py_assert` (Bug Localization & Repair):** Appends deterministic unit-test assertions covering edge cases and invariants; requires exit code `0`.
 3. **`py_perf` (`TLE → AC` Optimization):** Requires `100%` unit-test pass **and** times both `naive_code` and candidate code (`time.perf_counter()`), keeping only completions with **`speedup >= 2.0×`**.
-4. **`exact_literals` (Stateful Execution Tracing):** Verifies that every required final register/state assignment (`lhs = rhs`) matches ground truth.
+4. **`exact_literals` (Stateful Execution Tracing):** Verifies that every required final register/state assignment (`lhs = rhs`) matches ground truth. The last value the answer assigns to each `lhs` is compared as a Python literal. (Until 2026-12, `rhs` found anywhere in the answer also passed, so the `exec_trace_*` rows of `R5-A` were checked more weakly than this.)
 5. **Completeness & Mode-Fidelity Gate:** Even when unit tests pass, a completion is **rejected** unless:
    - `finish_reason == "stop"` (zero length-truncated or cap-hit traces),
    - `Direct` (`thinking=False`) completions contain **no** `<think>` reasoning leakage, and

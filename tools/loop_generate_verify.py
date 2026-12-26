@@ -21,6 +21,7 @@ Example:
 from __future__ import annotations
 
 import argparse
+import ast
 import concurrent.futures
 import json
 import math
@@ -100,16 +101,64 @@ def extract_code(body: str) -> str | None:
     return None
 
 
+def _literal_at(text: str) -> tuple[Any, int] | None:
+    """(value, end) of the Python literal `text` starts with (number, string, list, tuple, dict, True/False/None)."""
+    if text.startswith(("(", "[", "{")):
+        depth = 0
+        for i, ch in enumerate(text):
+            depth += (ch in "([{") - (ch in ")]}")
+            if depth == 0:
+                end = i + 1
+                break
+        else:
+            return None
+    else:
+        m = re.match(r"""-?(?:0[bxo][\da-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?!\w)|(?:True|False|None)\b"""
+                     r"""|'[^'\n]*'|"[^"\n]*\"""", text)
+        if not m:
+            return None
+        end = m.end()
+    try:
+        return ast.literal_eval(text[:end]), end
+    except (ValueError, SyntaxError, MemoryError, RecursionError):
+        return None
+
+
+# the left part of a calculation, up to its next `=`: `5 + 18 = `, `dp[2][2] = `
+CALC_RE = re.compile(r"-?[\w\[\]().]+(?:[ \t]*[-+*/%&^<>][-+*/%&^<> \t]*[\w\[\]().]+)*[ \t]*=[ \t]*")
+
+
+def final_assignment_ok(lit: str, content: str) -> bool:
+    """Does the LAST value the answer gives for the left side of `lhs = rhs` equal rhs? The value must be written as an
+    assignment (`=`, `:`, `is`, an arrow or a table cell), with or without markdown around it; the same digits anywhere
+    else in the answer do not count. A right side like `9 (0b001001)` also needs its binary form on the same line."""
+    def plain(s: str) -> str:
+        return re.sub(r"`|\*\*|\$", "", s).replace("\\_", "_")
+    lhs, _, rhs = (x.strip() for x in plain(lit).partition("="))
+    text = plain(content)
+    at = re.compile(r"(?<![\w.])" + re.escape(lhs) + r"[ \t]*(?:\([^()\n]*\)[ \t]*)?(?:==?|:|\||→|->|\bis\b)\s*")
+    want = _literal_at(rhs)
+    if want is None:  # not a literal: the text of the last `lhs =`, as a whole word
+        ends = [m.end() for m in at.finditer(text) if "=" in m.group()[len(lhs):]]
+        return bool(ends) and re.match(re.escape(rhs) + r"(?![\w.]*\w)", text[ends[-1]:]) is not None
+    extra = re.findall(r"\b0b([01]+)\b", rhs[want[1]:])
+    ok = False
+    for m in at.finditer(text):
+        tail = text[m.end():]
+        while step := CALC_RE.match(tail):  # `ans = 5 + 18 = 23` says 23
+            tail = tail[step.end():]
+        got = _literal_at(tail)
+        if got is None:  # prose or an expression, not a value of lhs
+            continue
+        rest = tail[got[1]:].split("\n", 1)[0]
+        ok = repr(got[0]) == repr(want[0]) and all(re.search(rf"(?<!\w)(?:0b)?{b}\b", rest) for b in extra)
+    return ok
+
+
 def verify_item(item: dict[str, Any], content: str) -> tuple[bool, dict[str, Any]]:
     vtype = item["verify_type"]
     if vtype == "exact_literals":
-        norm_c = re.sub(r"\s+", " ", content)
-        missing = []
-        for lit in item.get("must_contain", []):
-            lhs, _, rhs = lit.partition("=")
-            pat = re.escape(lhs.strip()) + r"\s*=\s*" + re.escape(rhs.strip())
-            if not re.search(pat, norm_c) and rhs.strip() not in norm_c:
-                missing.append(lit)
+        missing = [lit for lit in item.get("must_contain", []) if not final_assignment_ok(lit, content)]
         return len(missing) == 0, {"missing": missing}
 
     code = extract_code(content)

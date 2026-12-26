@@ -58,3 +58,54 @@ def test_without_a_sandbox_the_tool_does_not_start(tool, args, tmp_path, monkeyp
     assert not (tmp_path / "o").exists()
     with pytest.raises(SystemExit, match="no working sandbox"):  # and never a plain False
         tool.run_py_sandboxed("print(1)")
+
+
+def _trace(must, answer):
+    return G.verify_item({"verify_type": "exact_literals", "must_contain": must}, answer)[0]
+
+
+@pytest.mark.parametrize("must,answer", [
+    ("state = 3", "After 3 steps: `state = 13`"),
+    ("state = 3", "3 steps later the result is `state = 4`"),
+    ("state = 3", "state = 3.5"),
+    ("state = 3", "substate = 3"),
+    ("state = 3", "the answer is 3"),
+    ("state = 3", "First `state = 3`, then CLEAR.\n\nFinal result:\n- `state = 1`"),
+    ("ans = 23", "ans = 23 + 4 = 27"),
+    ("res = [1, 2]", "res = [1, 2, 3]"),
+    ("res = [1, 2]", "arr = [1, 2]\nres = [2, 1]"),
+    ("best_span = (0, 3)", "best_span = (0, 31)"),
+    ("final_mask = 9` (`0b001001`)", "- `final_mask = 9` (`0b001011`)"),
+    ("final_mask = 9` (`0b001001`)", "- Step 5: mask = `9` (`001001`)\n- `final_mask = 8` (`0b001000`)"),
+    ("mode = OPEN", "mode = OPEN, then mode = CLOSED"),
+    ("state = 3", ""),
+])
+def test_exec_trace_rejects_a_wrong_final_value(must, answer):
+    assert not _trace([must], answer)
+
+
+@pytest.mark.parametrize("must,answer", [
+    ("state = 3", "`state = 13` after step 1.\n\nFinal result:\n- `state = 3`."),
+    ("ans = 23", "**ans** = **23**"),
+    ("ans = 23", "The final `ans` is 23."),
+    ("ans = 23", "| `ans` | `23` |"),
+    ("ans = 23", "ans = 5 + 18 = 23"),
+    ("ans = 23", "ans = dp_table[-1][-1] = 23, where `ans` is the smallest sum"),
+    ("ans = -23", "ans=-23"),
+    ("dp_table[-1] = [4, 9, 23]", "`dp_table[-1]` (bottom row): `[4,9,23]`"),
+    ("res = [1, -1]", "res = [-1] * 2\n...\nres =\n[1, -1]"),
+    ("best_span = (0, 3)", "best_len = 4, best_span = (0, 3)"),
+    ("final_mask = 9` (`0b001001`)", "- `final_mask = 9` (`0b001001`)"),
+    ("final_mask = 9` (`0b001001`)", "final_mask = 9 (binary 001001)"),
+    ("mode = OPEN", "mode = CLOSED, then mode = OPEN"),
+])
+def test_exec_trace_accepts_the_right_final_value_in_any_layout(must, answer):
+    assert _trace([must], answer)
+
+
+def test_exec_trace_needs_every_assignment():
+    item = {"verify_type": "exact_literals", "must_contain": ["a = 1", "b = 2"]}
+    assert G.verify_item(item, "a = 1\nb = 2") == (True, {"missing": []})
+    assert G.verify_item(item, "a = 1\nb = 12") == (False, {"missing": ["b = 2"]})
+    t = "-" * 20000 + "a" * 20000 + " = " + "[" * 20000  # no slow or deep match on an odd answer
+    assert not _trace(["a = 1"], t)
