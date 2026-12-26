@@ -344,6 +344,18 @@ def test_one_of_many_hosted_models_is_not_picked_by_chance(tmp_path, monkeypatch
     assert "--model" in status and rows == [] and asked == ["GET /api/v1/models"]
 
 
+@pytest.mark.parametrize("bad", [{"error": {"message": "overloaded", "code": 502}}, {"choices": []}, {"choices": None}])
+def test_an_error_sent_with_status_200_is_retried_and_not_scored(tmp_path, monkeypatch, bad):
+    status, rows, asked = _hosted(tmp_path, monkeypatch, ["m1"], [bad, GOOD_REPLY])
+    assert status == 0 and rows[0]["passed"] and sum("POST" in x for x in asked) == 2
+    for f in (tmp_path / "o").iterdir():
+        f.unlink()
+    status, rows, asked = _hosted(tmp_path, monkeypatch, ["m1"], [bad])
+    assert status == 3 and rows == [] and sum("POST" in x for x in asked) == 3  # and the next resume asks again
+    assert not (tmp_path / "o" / "summary.json").exists()
+    assert "without an answer" in (tmp_path / "o" / "errors.jsonl").read_text()
+
+
 def test_ids_file_order_is_the_run_order(tmp_path, monkeypatch):
     probs = tmp_path / "p.jsonl"
     probs.write_text("".join(json.dumps(_stdin_item(q)) + "\n" for q in ("a", "b", "c")))

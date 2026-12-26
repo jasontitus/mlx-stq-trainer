@@ -96,6 +96,35 @@ def test_context_overflow_is_an_outcome_and_a_dead_server_stops_the_run():
         _model(url, retries=0, request_timeout=30)._post({"messages": []})
 
 
+def test_an_error_sent_with_status_200_is_a_request_failure(monkeypatch):
+    replies = []
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(replies.pop(0)).encode())
+
+    monkeypatch.setattr(S.time, "sleep", lambda s: None)
+    srv = _serve(H)
+    post = _model(f"http://127.0.0.1:{srv.server_port}", retries=1, request_timeout=30)._post
+    bad, good = {"error": {"message": "overloaded"}}, {"choices": [{"message": {"content": "x"}}]}
+    replies[:] = [bad, good]
+    assert post({"messages": []}) == good
+    replies[:] = [bad, {"choices": []}]
+    with pytest.raises(S.ServerDown, match="without an answer"):
+        post({"messages": []})
+    replies[:] = [{"error": {"message": "This model's maximum context length is 65536 tokens"}}]
+    with pytest.raises(S.ContextOverflow):
+        post({"messages": []})
+    srv.shutdown()
+    srv.server_close()
+
+
 def test_summary_counts_resolved_over_the_valid_set():
     rows = [{"instance_id": f"i{k}", "repo": "django/django" if k < 3 else "sphinx-doc/sphinx", "arm": "base",
              "exit_status": "Submitted", "steps": 10, "patch_chars": 5, "prompt_tokens": 100, "completion_tokens": 50,

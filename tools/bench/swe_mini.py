@@ -475,6 +475,9 @@ class ContextOverflow(RuntimeError):
     """The server refused the prompt as longer than its context: the instance ends there (recorded)."""
 
 
+TOO_LONG_RE = re.compile(r"context length|maximum context|context_length|exceeds the \d+-token context|too long", re.I)
+
+
 def api_messages(messages: list[dict]) -> list[dict]:
     """What goes back to the server: role + content only. reasoning_content, extra, tool fields never do."""
     return [{"role": m["role"], "content": m.get("content") or ""} for m in messages if m.get("role") != "exit"]
@@ -520,11 +523,17 @@ class SushiTextModel:
                                          headers={"Content-Type": "application/json"})
             try:
                 with urllib.request.urlopen(req, timeout=self.request_timeout) as r:
-                    return json.loads(r.read())
+                    resp = json.loads(r.read())
+                if isinstance(resp, dict) and resp.get("choices"):
+                    return resp
+                last = f"HTTP 200 without an answer: {json.dumps(resp)[:2000]}"  # some gateways send errors this way
+                if isinstance(resp, dict) and resp.get("error") and TOO_LONG_RE.search(last):
+                    raise ContextOverflow(last)
+            except ContextOverflow:
+                raise
             except urllib.error.HTTPError as e:
                 body = e.read().decode(errors="replace")[:2000]
-                if e.code == 400 and re.search(r"context length|maximum context|context_length|exceeds the \d+-token "
-                                               r"context|too long", body, re.I):
+                if e.code == 400 and TOO_LONG_RE.search(body):
                     raise ContextOverflow(body) from e
                 last = f"HTTP {e.code}: {body}"
                 if e.code < 500 and e.code not in (408, 429):
@@ -540,7 +549,7 @@ class SushiTextModel:
         t = time.perf_counter()
         resp = self._post(payload)
         wall = time.perf_counter() - t
-        choice = (resp.get("choices") or [{}])[0]
+        choice = resp["choices"][0]
         msg = choice.get("message") or {}
         content = msg.get("content") or ""
         usage = resp.get("usage") or {}

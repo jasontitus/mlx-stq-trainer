@@ -425,7 +425,10 @@ def chat(server, model, prompt, a):
                                  server.rstrip("/") + "/v1/chat/completions", data=json.dumps(payload).encode(),
                                  headers=_auth_headers(a))
     with urllib.request.urlopen(req, timeout=a.request_timeout) as r:
-        return json.loads(r.read())
+        resp = json.loads(r.read())
+    if not (isinstance(resp, dict) and resp.get("choices")):  # some gateways send their errors with HTTP 200
+        raise RuntimeError(f"HTTP 200 without an answer: {json.dumps(resp)[:500]}")
+    return resp
 
 
 def model_id(a):
@@ -586,7 +589,7 @@ def main(argv=None):
                                         "t": time.strftime("%F %T")}) + "\n")
                 print(json.dumps({"question_id": it["question_id"], "error": err[:200]}), flush=True)
             return
-        choice = (resp or {}).get("choices", [{}])[0]
+        choice = resp["choices"][0]
         msg = choice.get("message") or {}
         content = msg.get("content") or ""
         code = extract_code(content, thinking=False)
@@ -594,7 +597,7 @@ def main(argv=None):
         with grade_lock:  # one grader at a time: the per-problem wall-clock budget must not depend on --concurrency
             passed = grade_livecodebench(it, code)
             passed_lenient, lenient_src = lenient_pass(it, content, reasoning, passed)
-        usage = (resp or {}).get("usage") or {}
+        usage = resp.get("usage") or {}
         rec = {"question_id": it["question_id"], "arm": a.arm, "difficulty": it["difficulty"],
                "platform": it["platform"], "passed": bool(passed), "cap_hit": choice.get("finish_reason") == "length",
                "finish_reason": choice.get("finish_reason"), "completion_tokens": usage.get("completion_tokens"),
@@ -616,10 +619,11 @@ def main(argv=None):
     with ThreadPoolExecutor(max_workers=max(1, a.concurrency)) as ex:
         list(ex.map(one, todo))
     want = {it["question_id"] for it in items}  # the summary covers exactly the --ids set
-    results = [json.loads(x) for x in res_f.read_text().splitlines()]
+    results = [json.loads(x) for x in res_f.read_text().splitlines()] if res_f.exists() else []
     results = [r for r in results if r["question_id"] in want and not r.get("error")]
-    (out / "summary.json").write_text(json.dumps(summarize(results), indent=1) + "\n")
-    print(json.dumps(summarize(results)))
+    if results:  # else no request was answered: that is no score of 0
+        (out / "summary.json").write_text(json.dumps(summarize(results), indent=1) + "\n")
+        print(json.dumps(summarize(results)))
     missing = sorted(want - {r["question_id"] for r in results})
     if missing:  # a run with unanswered problems must not look finished (a queue marks it failed; resume retries)
         print(json.dumps({"missing": missing}), file=sys.stderr)
