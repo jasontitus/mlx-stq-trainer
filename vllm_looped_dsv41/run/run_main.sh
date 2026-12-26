@@ -227,8 +227,8 @@ score_sets() {  # arm, spec
       || log "nll $1 $s: some items failed (see errors file)"
   done
 }
-LCB() {  # arm, seed, out
-  python $W/lcb/lcb_eval.py --server http://127.0.0.1:8000 --model dsv41 --problems $W/lcb/hard80.jsonl \
+LCB() {  # arm, seed, out; only in the background ("LCB ... &"): exec makes $! the client itself, so a kill ends it
+  exec python $W/lcb/lcb_eval.py --server http://127.0.0.1:8000 --model dsv41 --problems $W/lcb/hard80.jsonl \
     --ids $W/lcb/hard80.txt --arm $1 --seed $2 --effort high --max-tokens 32768 --temperature 1.0 --top-p 1.0 \
     --concurrency 16 --out $3
 }
