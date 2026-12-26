@@ -113,7 +113,7 @@ def _literal_at(text: str) -> tuple[Any, int] | None:
         else:
             return None
     else:
-        m = re.match(r"""-?(?:0[bxo][\da-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?!\w)|(?:True|False|None)\b"""
+        m = re.match(r"""-?(?:0[bxo][\da-fA-F]+|\d+(?:_\d+)*(?:\.\d+)?(?:[eE][+-]?\d+)?)(?!\w)|(?:True|False|None)\b"""
                      r"""|'[^'\n]*'|"[^"\n]*\"""", text)
         if not m:
             return None
@@ -124,15 +124,27 @@ def _literal_at(text: str) -> tuple[Any, int] | None:
         return None
 
 
+CALL_RE = re.compile(r"(?<![\w.])[A-Za-z_][\w.]*\([^()\n]*\)")  # min(23, 40)
+ARROW_RE = re.compile(r"[ \t]*(?:→|⇒|->|=>)[ \t]*")
+MORE_RE = re.compile(r"[ \t]*(?:[+*/%^&]+[ \t]*[\w(\[]|-[ \t]*[\d(\[])")  # `1 + 2`: the literal is not the whole value
 # the left part of a calculation, up to its next `=`: `5 + 18 = `, `dp[2][2] = `
 CALC_RE = re.compile(r"-?[\w\[\]().]+(?:[ \t]*[-+*/%&^<>][-+*/%&^<> \t]*[\w\[\]().]+)*[ \t]*=[ \t]*")
+
+
+def _same(a: Any, b: Any) -> bool:
+    """Equal, and of the same types (1, 1.0 and True are three values); the order of dict keys and sets is free."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a == b and sorted(map(repr, a.items())) == sorted(map(repr, b.items()))
+    return repr(a) == repr(b) or (isinstance(a, set) and a == b)
 
 
 def final_assignment_ok(lit: str, content: str) -> bool:
     """Does the LAST value the answer gives for the left side of `lhs = rhs` equal rhs? The value must be written as an
     assignment (`=`, `:`, `is`, an arrow or a table cell), with or without markdown around it; the same digits anywhere
-    else in the answer do not count. A right side like `9 (0b001001)` also needs its binary form on the same line."""
+    else in the answer do not count. `state: 1 → 2 → 3` gives 3; `state = 1 + 2` gives no value. A right side like
+    `9 (0b001001)` also needs its binary form on the same line."""
     def plain(s: str) -> str:
+        s = re.sub(r"\\(?:text|texttt|mathrm|mathtt)\{([^{}\n]*)\}", r"\1", s)
         return re.sub(r"`|\*\*|\$", "", s).replace("\\_", "_")
     lhs, _, rhs = (x.strip() for x in plain(lit).partition("="))
     text = plain(content)
@@ -145,13 +157,18 @@ def final_assignment_ok(lit: str, content: str) -> bool:
     ok = False
     for m in at.finditer(text):
         tail = text[m.end():]
+        line = tail.split("\n", 1)[0]
+        if "'" not in line and '"' not in line:
+            tail = CALL_RE.sub("f", line) + tail[len(line):]
         while step := CALC_RE.match(tail):  # `ans = 5 + 18 = 23` says 23
             tail = tail[step.end():]
         got = _literal_at(tail)
-        if got is None:  # prose or an expression, not a value of lhs
+        while got and (arrow := ARROW_RE.match(tail, got[1])) and (new := _literal_at(tail[arrow.end():])):
+            tail, got = tail[arrow.end():], new
+        if got is None or MORE_RE.match(tail, got[1]):  # prose or an expression, not a value of lhs
             continue
         rest = tail[got[1]:].split("\n", 1)[0]
-        ok = repr(got[0]) == repr(want[0]) and all(re.search(rf"(?<!\w)(?:0b)?{b}\b", rest) for b in extra)
+        ok = _same(got[0], want[0]) and all(re.search(rf"(?<!\w)(?:0b)?{b}\b", rest) for b in extra)
     return ok
 
 

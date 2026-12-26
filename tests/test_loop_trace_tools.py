@@ -78,6 +78,11 @@ def _trace(must, answer):
     ("final_mask = 9` (`0b001001`)", "- `final_mask = 9` (`0b001011`)"),
     ("final_mask = 9` (`0b001001`)", "- Step 5: mask = `9` (`001001`)\n- `final_mask = 8` (`0b001000`)"),
     ("mode = OPEN", "mode = OPEN, then mode = CLOSED"),
+    ("state = 2", "state = 2 → 3"),
+    ("state = 1", "state: 1 -> 2 -> 3"),
+    ("ans = 23", "ans = 23 + 4"),
+    ("ans = 23", "ans = min(23, 40) = 40"),
+    ("flags = {1: True}", "flags = {1: 1}"),
     ("state = 3", ""),
 ])
 def test_exec_trace_rejects_a_wrong_final_value(must, answer):
@@ -98,6 +103,15 @@ def test_exec_trace_rejects_a_wrong_final_value(must, answer):
     ("final_mask = 9` (`0b001001`)", "- `final_mask = 9` (`0b001001`)"),
     ("final_mask = 9` (`0b001001`)", "final_mask = 9 (binary 001001)"),
     ("mode = OPEN", "mode = CLOSED, then mode = OPEN"),
+    ("state = 3", "state = 2 → 3"),
+    ("state = 3", "state: 1 -> 2 -> 3"),
+    ("state = 3", "state = 3, since state = 1 + 2"),
+    ("ans = 23", "ans = min(23, 40) = 23"),
+    ("ans = 23", "ans = 20 + max(a, 3) = 23"),
+    ("last_state = 3", "$$\\text{last\\_state} = 3$$"),
+    ("d = {1: 2, 3: 4}", "d = {3: 4, 1: 2}"),
+    ("s = 'f(x)'", "s = 'f(x)'"),
+    ("ans = 1000000", "ans = 1_000_000"),
 ])
 def test_exec_trace_accepts_the_right_final_value_in_any_layout(must, answer):
     assert _trace([must], answer)
@@ -109,3 +123,4 @@ def test_exec_trace_needs_every_assignment():
     assert G.verify_item(item, "a = 1\nb = 12") == (False, {"missing": ["b = 2"]})
     t = "-" * 20000 + "a" * 20000 + " = " + "[" * 20000  # no slow or deep match on an odd answer
     assert not _trace(["a = 1"], t)
+    assert not _trace(["a = 1"], "a = " + "b." * 20000 + "(" * 20000)
