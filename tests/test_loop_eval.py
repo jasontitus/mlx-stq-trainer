@@ -202,6 +202,22 @@ def _arm_scores(m, spec, items, rows):
     return LE.run_arm(m, LE.parse_arm(spec), items, rows, 2, lambda rec: None)
 
 
+def test_an_adapter_arm_beside_a_stem_loop_arm_is_scored_with_its_lora(tmp_path, monkeypatch):
+    m, d = _stem_ckpt(tmp_path)
+    tied = _model(core=(22, 24))  # the same weights, without a stem arm
+    lora = _all_lora(tied)
+    monkeypatch.setattr(LE, "load_adapter", lambda path, layers: (lora, 2.0, {}))
+    items = _items()
+    rows = [{"entry": 300 + k, "input_ids": it["input_ids"], "loss_start": it["loss_start"], "i": k}
+            for k, it in enumerate(items)]
+    want = _arm_scores(tied, "b20=adapter:x", items, rows)
+    assert want != _arm_scores(tied, "base=base", items, rows)
+    assert _arm_scores(m, "b20=adapter:x", items, rows) == want  # the model has the stem arm's spec
+    loop = _arm_scores(m, f"l=loop:{d}", items, rows)
+    assert _arm_scores(m, "b20=adapter:x", items, rows) == want  # and after a stem arm
+    assert _arm_scores(m, f"l=loop:{d}", items, rows) == loop
+
+
 def test_loopcd_arm_at_omega_0_is_the_loop_arm_bit_for_bit_and_moves_the_scores_above(tmp_path):
     m, d = _stem_ckpt(tmp_path)
     items = _items()

@@ -38,6 +38,7 @@ inputs). summary.json records the base model and the entries' producer mix.
       --arm loop_T3=loop:runs/b20-loop/ckpt/step-000112@3 --control b20
 """
 import argparse
+import dataclasses
 import hashlib
 import json
 import math
@@ -51,10 +52,12 @@ import numpy as np
 
 TREE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(TREE / "src"))
-from exl3_mlx import block  # noqa: E402
+from exl3_mlx import (
+    block,  # noqa: E402
+    qmm_moe,  # noqa: E402
+)
 from exl3_mlx import dsv41_turns as DT  # noqa: E402
 from exl3_mlx import loop as LP  # noqa: E402
-from exl3_mlx import qmm_moe  # noqa: E402
 from exl3_mlx import stqtrain as T  # noqa: E402
 from exl3_mlx.hc import final_collapse  # noqa: E402
 
@@ -264,6 +267,8 @@ def run_arm(model, arm, items, rows, batch, log, batch_tokens=0):
         has_adapter = (adapter_dir(arm["path"]) / "adapter_config.json").exists()
         if arm["kind"] == "adapter" or has_adapter:
             lora, scale, _ = load_adapter(arm["path"], model.layers)
+            if arm["kind"] == "adapter":  # a stem spec, of the first loop arm or the one before, would ignore this LoRA
+                model.spec = dataclasses.replace(model.spec, lora_mode="tied")
         else:  # a stem (looped-Qwen layout) checkpoint: no B20 adapter, its LoRA lives in loop/
             lora = base_lora(model.layers)
             lcfg = json.loads((Path(arm["path"]) / "loop" / "loop_config.json").read_text())
