@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import struct
 from pathlib import Path
@@ -550,4 +551,23 @@ def test_a_layer_that_does_not_fit_on_the_disk_stays_in_ram(tmp_path, monkeypatc
     assert on_disk == (why == "elsewhere") and bank.n_exp == 2
     assert ("stay in host RAM" in capsys.readouterr().out) != on_disk
     assert len(list(cache.glob("*layer_*"))) + len(list(cache.glob(".layer_*"))) == on_disk
+    qmm_moe.clear_qmm_cache()
+
+
+def test_the_half_written_file_of_a_killed_run_is_removed(tmp_path, monkeypatch):
+    """5.3 GB under a hidden name: a run killed while it converts a layer (run_guard.sh does that) cannot remove it."""
+    import subprocess
+    import sys
+    dead = subprocess.Popen([sys.executable, "-c", ""])
+    dead.wait()
+    for k, v in (("MOE", "h128_affine4"), ("ALL_LAYERS", "0"), ("OFFLOAD_NONCORE", "1"), ("DISK_CACHE_DIR", str(tmp_path))):
+        monkeypatch.setenv(f"EXL3_QMM_{k}", v)
+    old = tmp_path / f".layer_22_h128_affine4_0123456789ab.{dead.pid}.1234.tmp.safetensors"
+    running = tmp_path / f".layer_22_h128_affine4_0123456789ab.{os.getppid()}.1234.tmp.safetensors"
+    other = tmp_path / ".layer_notes.tmp.safetensors"
+    for f in (old, running, other):
+        f.write_bytes(b"half")
+    qmm_moe.clear_qmm_cache()
+    assert isinstance(qmm_moe.get_or_build_stq_qmm_bank(_TwoExperts(tmp_path / "pack")), qmm_moe.DiskStreamedQMMBank)
+    assert not old.exists() and running.exists() and other.exists()
     qmm_moe.clear_qmm_cache()

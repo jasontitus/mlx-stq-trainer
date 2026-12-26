@@ -633,6 +633,17 @@ def disk_bank_path(cache_dir: str | Path, W, mode_name: str) -> Path:
     return Path(cache_dir) / f"{name}.safetensors"
 
 
+def _remove_stale_parts(cache_dir: Path) -> None:
+    """Remove what runs that were killed while they wrote a bank have left (see from_bank for the name)."""
+    for part in cache_dir.glob(".layer_*.*.*.tmp.safetensors"):
+        try:
+            os.kill(int(part.name.split(".")[-4]), 0)
+        except ProcessLookupError:
+            part.unlink(missing_ok=True)
+        except (ValueError, OSError):  # not our name, or another user's process
+            pass
+
+
 class DiskStreamedQMMBank(QMMExpertBank):
     """File-backed `.safetensors` QMMExpertBank that keeps `0 GB` wired in VRAM when idle.
 
@@ -675,6 +686,7 @@ class DiskStreamedQMMBank(QMMExpertBank):
         p = Path(st_path)
         p.parent.mkdir(parents=True, exist_ok=True)
         (p.parent / ".metadata_never_index").touch()
+        _remove_stale_parts(p.parent)
         # nobody chose the default directory, so it must not take the last room on the system disk
         keep = apple_silicon_profile.DISK_FLOOR_GB * 1e9 if p.parent == Path(apple_silicon_profile.DISK_CACHE_DIR).expanduser() else 0
         free = shutil.disk_usage(p.parent).free
