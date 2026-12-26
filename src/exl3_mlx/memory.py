@@ -29,6 +29,14 @@ class HeadroomNotMeasured(MemoryError):
     """vm_stat gave no answer: unlike the other MemoryErrors, no violation was measured."""
 
 
+def _tell(text):
+    """To stderr if it is still there: a closed terminal must not end the watchdog, or keep it from ending the run."""
+    try:
+        print(text, file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
 class MemoryBudget:
     def __init__(self, gib=16.0, *, cache_mib=64, reserve_gib=32.0):
         validate_memory_budget(gib, cache_mib, reserve_gib)
@@ -107,11 +115,9 @@ class MemoryBudget:
                             failed_measurements += 1
                             if failed_measurements >= MAX_FAILED_MEASUREMENTS:
                                 raise
-                            print(
+                            _tell(
                                 f"\n{error} ({error.__cause__!r}); trying again in 5 s "
-                                f"({failed_measurements} of {MAX_FAILED_MEASUREMENTS} failures in a row).",
-                                file=sys.stderr,
-                                flush=True,
+                                f"({failed_measurements} of {MAX_FAILED_MEASUREMENTS} failures in a row)."
                             )
                         last_system_check = time.monotonic()
                 except MemoryError as error:
@@ -135,11 +141,7 @@ class MemoryBudget:
                             )
                         except OSError:
                             pass
-                    print(
-                        f"\n{error}. Aborting this training process; completed step checkpoints are preserved.",
-                        file=sys.stderr,
-                        flush=True,
-                    )
+                    _tell(f"\n{error}. Aborting this training process; completed step checkpoints are preserved.")
                     os._exit(75)
 
         self._thread = threading.Thread(target=watch, name="exl3-memory-budget", daemon=True)

@@ -55,6 +55,7 @@ def test_system_reserve_is_monitored_after_startup(monkeypatch):
         guard.check_system_headroom()
 
 
+@pytest.mark.parametrize("terminal", ["open", "gone"])
 @pytest.mark.parametrize(
     "answers, aborts_after",
     [
@@ -64,7 +65,7 @@ def test_system_reserve_is_monitored_after_startup(monkeypatch):
     ],
 )
 def test_watchdog_survives_failed_measurements_but_not_a_missing_reserve(
-    monkeypatch, tmp_path, answers, aborts_after
+    monkeypatch, tmp_path, answers, aborts_after, terminal
 ):
     import json
     import subprocess
@@ -99,6 +100,11 @@ def test_watchdog_survives_failed_measurements_but_not_a_missing_reserve(
         guard._stop.set()  # ends the watchdog thread, as os._exit would
         done.set()
 
+    def gone(_text):
+        raise OSError(5, "Input/output error")  # what a write to a closed terminal gives
+
+    if terminal == "gone":
+        monkeypatch.setattr(memory.sys, "stderr", SimpleNamespace(write=gone, flush=lambda: None))
     monkeypatch.setattr(memory.sys, "platform", "darwin")
     monkeypatch.setattr(memory.subprocess, "run", vm_stat)
     monkeypatch.setattr(memory, "time", SimpleNamespace(monotonic=clock))
