@@ -162,7 +162,16 @@ mkdir -p "$INSTALL_DIR" "$BIN_LINK_DIR"
 KIT_ROOT="$INSTALL_DIR/dsv41-loop-friend-eval-kit"
 if [ ! -f "$KIT_ROOT/adapters/r5a-000300/loop.json" ]; then
   echo "[dsv41-loop] Downloading Looped DeepSeek-V4.1 adapter + sushi bundle to $INSTALL_DIR..."
-  curl -fL "$KIT_URL" | tar xz -C "$INSTALL_DIR"
+  # Unpacked aside first: a broken download must not look like an installed kit. loop.json, tested above, comes last.
+  KIT_NEW="$INSTALL_DIR/.kit-download"
+  rm -rf "$KIT_NEW"
+  mkdir "$KIT_NEW"
+  curl -fL "$KIT_URL" | tar xz -C "$KIT_NEW"
+  mv "$KIT_NEW/dsv41-loop-friend-eval-kit/adapters/r5a-000300/loop.json" "$KIT_NEW/loop.json"
+  mkdir -p "$KIT_ROOT"
+  tar cf - -C "$KIT_NEW/dsv41-loop-friend-eval-kit" . | tar xf - -C "$KIT_ROOT"
+  mv "$KIT_NEW/loop.json" "$KIT_ROOT/adapters/r5a-000300/loop.json"
+  rm -rf "$KIT_NEW"
 fi
 xattr -dr com.apple.quarantine "$KIT_ROOT/bin/darwin-arm64" 2>/dev/null || true
 
@@ -226,6 +235,7 @@ fi
 SBIN_CHECK="${SUSHI_BIN:-$KIT_ROOT/bin/darwin-arm64/sushi/sushi}"
 if ! "$SBIN_CHECK" --version >/dev/null 2>&1; then
   echo "ERROR: $SBIN_CHECK failed to start on macOS ${MACOS_VER}. Ensure macOS 26.2+ is installed." >&2
+  echo "       If an earlier install was interrupted, delete $KIT_ROOT and run the installer again." >&2
   exit 1
 fi
 

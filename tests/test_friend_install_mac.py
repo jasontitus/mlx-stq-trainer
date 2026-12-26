@@ -1,7 +1,9 @@
 """tools/friend_eval/install_mac.sh on a stand-in Mac: uname, sysctl, sw_vers, df, curl, sushi and the download Python are
 stubs first on PATH, HOME is a temporary directory. Nothing is downloaded or served."""
 import os
+import random
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -144,6 +146,34 @@ def test_the_printed_evaluation_command_uses_the_installed_weights(mac, tmp_path
     mac.stub("run_friend_eval", 'echo "eval sees: $STQ_PACK_DIR"', mac.home / ".dsv41-loop" / "dsv41-loop-friend-eval-kit")
     p = subprocess.run([BASH, "-c", cmd], env=mac.env(), capture_output=True, text=True)
     assert p.stdout == f"eval sees: {ssd}\n", p.stderr
+
+
+def test_an_interrupted_kit_download_is_not_taken_for_an_installed_kit(mac, tmp_path):
+    kit = mac.home / ".dsv41-loop" / "dsv41-loop-friend-eval-kit"
+    src = tmp_path / "src" / kit.name
+    shutil.move(kit, src)
+    (src / "bench_data").mkdir()
+    (src / "bench_data" / "problems.jsonl").write_bytes(random.Random(0).randbytes(300_000))
+    (src / "run_friend_eval").write_text("kit")
+    tar = tmp_path / "kit.tar.gz"  # loop.json comes before the rest, as it may in the released kit
+    names = [f"{kit.name}/{n}" for n in ("adapters", "bench_data", "run_friend_eval")]
+    subprocess.run(["tar", "czf", tar, "-C", src.parent, *names], check=True)
+    env = {"SUSHI_BIN": mac.bin / "sushi", "GETS": "config.json"}
+    for body in (f"head -c 100000 {tar}; exit 18", f"head -c 100000 {tar}"):  # a broken transfer; a short one
+        mac.stub("curl", f'case "$*" in *.tar.gz*) {body} ;; *) exit 22 ;; esac')
+        rc, out = mac.install(**env)
+        assert rc != 0 and not (kit / "adapters" / "r5a-000300" / "loop.json").exists(), out
+    (kit / "results").mkdir(parents=True)  # what is there already stays
+    (kit / "results" / "mine").write_text("x")
+    mac.stub("curl", f'case "$*" in *.tar.gz*) cat {tar} ;; *) exit 22 ;; esac')
+    rc, out = mac.install(**env)
+    assert rc == 0, out
+    for f in ("adapters/r5a-000300/loop.json", "bench_data/problems.jsonl", "run_friend_eval"):
+        assert (kit / f).read_bytes() == (src / f).read_bytes()
+    assert (kit / "results" / "mine").exists() and not (kit.parent / ".kit-download").exists()
+    mac.stub("curl", f"echo curl >> {mac.log}; exit 22")
+    mac.calls()
+    assert mac.install(**env)[0] == 0 and "Downloading Looped" not in mac.install(**env)[1]
 
 
 def test_both_scripts_tell_a_whole_pack_in_the_same_way():
