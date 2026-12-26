@@ -107,7 +107,8 @@ def main(argv=None) -> None:
         board[sub] = {}
         for label, host_hw, eng, rows_by_id, bwall in runs:
             hit = [rows_by_id[q] for q in ids if q in rows_by_id]
-            st = stats_for_rows(hit, len(ids), bwall)
+            # the batch time is that of the whole run: it says nothing about a part of its problems
+            st = stats_for_rows(hit, len(ids), bwall if len(hit) == len(rows_by_id) else None)
             if not st:
                 continue
             board[sub][label] = {"host_hardware": host_hw, "engine": eng, **st}
