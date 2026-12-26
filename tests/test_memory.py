@@ -55,6 +55,68 @@ def test_system_reserve_is_monitored_after_startup(monkeypatch):
         guard.check_system_headroom()
 
 
+@pytest.mark.parametrize(
+    "answers, aborts_after",
+    [
+        ("G" + "F" * 5 + "G" + "F" * 5 + "G", None),  # a reading in between starts the count again
+        ("G" + "F" * 6 + "G", 7),
+        ("GFL", 3),  # a measured violation still ends the run at once
+    ],
+)
+def test_watchdog_survives_failed_measurements_but_not_a_missing_reserve(
+    monkeypatch, tmp_path, answers, aborts_after
+):
+    import json
+    import subprocess
+    import threading
+    from types import SimpleNamespace
+
+    import exl3_mlx.memory as memory
+
+    done, seen, exits, now = threading.Event(), [], [], [0.0]
+
+    def vm_stat(*_a, **_kw):
+        if len(seen) == len(answers):
+            done.set()
+            return SimpleNamespace(stdout=page(99))
+        seen.append(answers[len(seen)])
+        if seen[-1] == "F":
+            raise subprocess.TimeoutExpired("vm_stat", 5)
+        return SimpleNamespace(stdout=page(99 if seen[-1] == "G" else 1))
+
+    def page(gib):
+        return (
+            "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+            f"Pages free: {gib * 2**30 // 16384}.\nPages inactive: 0.\nPages speculative: 0.\n"
+        )
+
+    def clock():
+        now[0] += 5
+        return now[0]
+
+    def leave(code):
+        exits.append(code)
+        guard._stop.set()  # ends the watchdog thread, as os._exit would
+        done.set()
+
+    monkeypatch.setattr(memory.sys, "platform", "darwin")
+    monkeypatch.setattr(memory.subprocess, "run", vm_stat)
+    monkeypatch.setattr(memory, "time", SimpleNamespace(monotonic=clock))
+    monkeypatch.setattr(memory.os, "_exit", leave)
+    monkeypatch.setattr(MemoryBudget, "usage", lambda self: 0)
+    guard = MemoryBudget(16, reserve_gib=32)
+    guard.abort_path = tmp_path / "abort.json"
+    monkeypatch.setattr(guard._stop, "wait", lambda _s: threading.Event().wait(0.001) or guard._stop.is_set())
+    with guard:
+        assert done.wait(20)
+    if aborts_after is None:
+        assert not exits and len(seen) == len(answers) and not guard.abort_path.exists()
+    else:
+        assert exits == [75] and len(seen) == aborts_after
+        reason = json.loads(guard.abort_path.read_text())["reason"]
+        assert ("system reserve" if answers[aborts_after - 1] == "L" else "Could not measure") in reason
+
+
 def test_development_budget_still_requires_budget_plus_system_reserve(monkeypatch):
     from types import SimpleNamespace
 

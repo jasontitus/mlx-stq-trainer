@@ -328,7 +328,8 @@ preserves the configured reserve (32 GiB by default); startup requires budget
 plus reserve. MLX's allocator
 limit is advisory, **not an OS hard quota**. An allocation can overshoot before the
 watchdog runs. Exit code 75 means the watchdog terminated this process; `memory-abort.json` records the reason when
-it can be written. A failed
+it can be written. A headroom check that gets no answer from `vm_stat` is repeated and
+ends the run only after six failures in a row. A failed
 startup headroom check means another workload needs to release memory first.
 
 If memory rises, lower sequence length first, then adapter rank and selected expert

@@ -20,6 +20,14 @@ import mlx.core as mx
 
 from .resources import validate_memory_budget
 
+# The watchdog measures the system reserve every 5 seconds. One slow or failed vm_stat says nothing about
+# memory, so only this many failures in a row (half a minute to a minute without a reading) end the run.
+MAX_FAILED_MEASUREMENTS = 6
+
+
+class HeadroomNotMeasured(MemoryError):
+    """vm_stat gave no answer: unlike the other MemoryErrors, no violation was measured."""
+
 
 class MemoryBudget:
     def __init__(self, gib=16.0, *, cache_mib=64, reserve_gib=32.0):
@@ -62,7 +70,7 @@ class MemoryBudget:
                 sum(counts[k] for k in ("Pages free", "Pages inactive", "Pages speculative")) * size
             )
         except (OSError, subprocess.SubprocessError, AttributeError, KeyError, ValueError) as error:
-            raise MemoryError("Could not measure system memory headroom") from error
+            raise HeadroomNotMeasured("Could not measure system memory headroom") from error
         required = self.reserve + (self.limit if startup else 0)
         if reclaimable < required:
             raise MemoryError(
@@ -87,11 +95,24 @@ class MemoryBudget:
 
         def watch():
             last_system_check = time.monotonic()
+            failed_measurements = 0
             while not self._stop.wait(0.1):
                 try:
                     self.check()
                     if time.monotonic() - last_system_check >= 5:
-                        self.check_system_headroom()
+                        try:
+                            self.check_system_headroom()
+                            failed_measurements = 0
+                        except HeadroomNotMeasured as error:
+                            failed_measurements += 1
+                            if failed_measurements >= MAX_FAILED_MEASUREMENTS:
+                                raise
+                            print(
+                                f"\n{error} ({error.__cause__!r}); trying again in 5 s "
+                                f"({failed_measurements} of {MAX_FAILED_MEASUREMENTS} failures in a row).",
+                                file=sys.stderr,
+                                flush=True,
+                            )
                         last_system_check = time.monotonic()
                 except MemoryError as error:
                     if self._stop.is_set():
