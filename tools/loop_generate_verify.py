@@ -4,8 +4,9 @@
 Safety & quality invariants:
   - Sends only decontaminated public/synthetic coding prompts from prompts_*.jsonl.
   - Reads the API key from --api-key-file or $DEEPINFRA_API_KEY / $OPENAI_API_KEY; never prints or logs the key.
-  - Executes candidate Python code in an isolated subprocess (`python -I`, plus macOS `sandbox-exec` with network
-    and non-/tmp file writes denied when running on macOS).
+  - Executes candidate Python code in an isolated subprocess (`python -I`) without network, file writes
+    outside temp dirs, or the environment (it holds the API key): tools/bench/lcb_eval.py, sandbox-exec on macOS and
+    bubblewrap on Linux. Without a working sandbox it stops before the first request, unless --allow-unsandboxed.
   - Enforces unit-test pass (`stdin_stdout` with float tolerance, `py_assert`, `py_perf >= 2.0x`, or `exact_literals`),
     `finish_reason == "stop"`, and strict `<think>` mode fidelity (`Direct` vs `low`/`high`).
   - Resumable: skips prompt IDs already recorded without API transport errors in `--out`.
@@ -33,13 +34,12 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent / "bench"))
+from lcb_eval import require_sandbox, run_untrusted  # noqa: E402
+
 CODE_BLOCK_RE = re.compile(r"```(?:python)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 THINK_TAG_RE = re.compile(r"^\s*<think>(.*?)</think>\s*(.*)$", re.DOTALL)
 FLOAT_TOKEN_RE = re.compile(r"^[+-]?(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?$|^[+-]?\d+[eE][+-]?\d+$")
-SANDBOX = (
-    '(version 1)(allow default)(deny network*)(deny file-write*)'
-    '(allow file-write* (subpath "/private/tmp") (subpath "/private/var/folders") (literal "/dev/null"))'
-)
 LCB_IMPORTS = (
     "from typing import *\n"
     "import math, sys, os, re, json, bisect, heapq, collections, itertools, functools\n"
@@ -52,10 +52,8 @@ LCB_IMPORTS = (
 
 def run_py_sandboxed(code: str, stdin_data: str = "", timeout_s: float = 6.0) -> tuple[bool, str, str]:
     argv = [sys.executable, "-I", "-c", code]
-    if sys.platform == "darwin":
-        argv = ["/usr/bin/sandbox-exec", "-p", SANDBOX, *argv]
     try:
-        proc = subprocess.run(argv, input=stdin_data, capture_output=True, text=True, timeout=timeout_s)
+        proc = run_untrusted(argv, input=stdin_data, capture_output=True, text=True, timeout=timeout_s)
         return proc.returncode == 0, proc.stdout, proc.stderr[-400:]
     except subprocess.TimeoutExpired:
         return False, "", "timeout"
@@ -287,7 +285,10 @@ def main() -> None:
     ap.add_argument("--concurrency", type=int, default=16)
     ap.add_argument("--timeout", type=float, default=1800.0)
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--allow-unsandboxed", action="store_true", help="run the generated programs even where no sandbox "
+                    "works: they can then read your files and use the network")
     a = ap.parse_args()
+    require_sandbox(a.allow_unsandboxed)  # before any paid request
 
     api_key = resolve_api_key(a.api_key_file)
     out_path = Path(a.out)

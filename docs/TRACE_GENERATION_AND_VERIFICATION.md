@@ -48,7 +48,7 @@ Before calling the teacher model, `loop_build_r5_prompts.py` builds a candidate 
 - **Pre-Generation N-Gram Filter:** Drops any candidate prompt sharing a word 13-gram with **`6,894,676` indexed benchmark 13-grams** (`LiveCodeBench v5/v6`, `HumanEval+`, `MBPP+`, `SWE-bench`, `DeepSWE`, `Terminal-Bench`, `AIME 2025`, `GPQA Diamond`) or exceeding `0.5` word 8-gram Jaccard similarity against any held-out evaluation prompt.
 
 ### Gate 2 — On-Policy Sampling & Sandboxed Execution Verification ([`tools/loop_generate_verify.py`](../tools/loop_generate_verify.py))
-`loop_generate_verify.py` queries `deepseek-ai/DeepSeek-V4.1-Flash-1017` (`temperature=0.8`, `top_p=1.0`, `max_tokens=28672`) and immediately grades every completion inside an isolated subprocess (`python3 -I`, wrapped in macOS `sandbox-exec` with `(deny network*)(deny file-write*)` outside `/tmp`, `6–8 s` wall-clock timeout):
+`loop_generate_verify.py` queries `deepseek-ai/DeepSeek-V4.1-Flash-1017` (`temperature=0.8`, `top_p=1.0`, `max_tokens=28672`) and immediately grades every completion inside an isolated subprocess (`python3 -I`, wrapped in macOS `sandbox-exec` with `(deny network*)(deny file-write*)` outside `/tmp`, or in `bubblewrap` on Linux; the tool refuses to start without one unless `--allow-unsandboxed` is given; `6–8 s` wall-clock timeout):
 
 1. **`stdin_stdout` (Competitive Coding):** Runs extracted Python code against every sample test case; requires exit code `0` and exact line/token match (`1e-6` relative/absolute tolerance on float-formatted outputs, exact match on integers and strings).
 2. **`py_assert` (Bug Localization & Repair):** Appends deterministic unit-test assertions covering edge cases and invariants; requires exit code `0`.

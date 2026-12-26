@@ -3,7 +3,9 @@
 
 Constructs multi-effort candidate prompts across:
   1. Competitive coding (`effort="high"`=75, `effort="low"`=50, `Direct`), pre-verifying that the upstream reference
-     solution passes all extracted Sample Input / Sample Output test cases in a sandboxed subprocess.
+     solution passes all extracted Sample Input / Sample Output test cases in a sandboxed subprocess
+     (tools/bench/lcb_eval.py: sandbox-exec on macOS, bubblewrap on Linux; without a working one the tool refuses to
+     start, unless --allow-unsandboxed).
   2. Multi-invariant / multi-function bug localization & repair (`effort="high"`=75) and `O(N^2) -> O(N)` `TLE -> AC`
      optimization (`effort="high"`=75, >=2.0x speedup target), when `--loopedqwen-dir` generators are provided.
   3. Stateful execution tracing (`effort="low"`=50 and `Direct`), verified against exact literal assignments.
@@ -21,10 +23,12 @@ import hashlib
 import json
 import random
 import re
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "bench"))
+from lcb_eval import require_sandbox, run_untrusted  # noqa: E402
 
 WORD_RE = re.compile(r"[a-z0-9]+")
 CODE_BLOCK_RE = re.compile(r"```(?:python)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
@@ -44,10 +48,6 @@ EXAMPLE_IO_PATTERNS = [
         re.DOTALL,
     ),
 ]
-SANDBOX = (
-    '(version 1)(allow default)(deny network*)(deny file-write*)'
-    '(allow file-write* (subpath "/private/tmp") (subpath "/private/var/folders") (literal "/dev/null"))'
-)
 
 
 def strip_jr_header(text: str) -> str:
@@ -78,10 +78,8 @@ def jaccard(a: set[int], b: set[int]) -> float:
 
 def run_py_sandboxed(code: str, stdin_data: str = "", timeout_s: float = 4.0) -> tuple[bool, str]:
     argv = [sys.executable, "-I", "-c", code]
-    if sys.platform == "darwin":
-        argv = ["/usr/bin/sandbox-exec", "-p", SANDBOX, *argv]
     try:
-        proc = subprocess.run(argv, input=stdin_data, capture_output=True, text=True, timeout=timeout_s)
+        proc = run_untrusted(argv, input=stdin_data, capture_output=True, text=True, timeout=timeout_s)
         return proc.returncode == 0, proc.stdout
     except Exception:
         return False, ""
@@ -405,7 +403,10 @@ def main() -> None:
     ap.add_argument("--n-bug", type=int, default=45)
     ap.add_argument("--n-opt", type=int, default=35)
     ap.add_argument("--n-trace", type=int, default=50)
+    ap.add_argument("--allow-unsandboxed", action="store_true", help="run the generated programs even where no sandbox "
+                    "works: they can then read your files and use the network")
     a = ap.parse_args()
+    require_sandbox(a.allow_unsandboxed)
 
     out_dir = Path(a.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
