@@ -459,7 +459,7 @@ check_out_dirs() {  # <name prefix> <what is served: the endpoint URL or the mod
       elif [ "$BACKEND" = "endpoint" ]; then name="${name}_e${eff}$SHARD_TAG"
       else name="$name${SHARD_TAG}_e${eff}"; fi
       "$PY" - "$OUT_ROOT/$name" "$MAX_TOKENS" "$2" "$CKPT_DIR" "$om" <<'PY' || bad=1
-import hashlib, json, pathlib, sys
+import hashlib, json, pathlib, shlex, sys
 out, max_tokens, served, ckpt, omega = sys.argv[1:]
 out = pathlib.Path(out)
 def sha(d, *names):
@@ -482,8 +482,12 @@ configs = sorted(out.glob("config.*.json"))
 old = json.loads((f if f.is_file() else configs[-1]).read_text()) if f.is_file() or configs else {}
 diff = [f"{k}: {old[k]} there, {now[k]} now" for k in now if k in old and old[k] != now[k]]
 if diff:
+    moved = ""
+    if all(d.startswith("server:") for d in diff):
+        moved = (f"\nIf only the address of the same model changed, confirm that and run again:\n"
+                 f"  echo {shlex.quote(json.dumps(now))} > {shlex.quote(str(f))}")
     raise SystemExit(f"FATAL: {out} holds {len(rows)} results from other settings ({'; '.join(diff)}). "
-                     "They would be reported as this run's. Use another --out (or --arm-label with --endpoint).")
+                     "They would be reported as this run's. Use another --out (or --arm-label with --endpoint)." + moved)
 unknown = [k for k in now if k not in old]
 if unknown:
     print(f"WARNING: {out} holds {len(rows)} results that do not record {', '.join(unknown)}: they are reused; use "

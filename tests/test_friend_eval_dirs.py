@@ -63,6 +63,22 @@ def test_endpoint_runs_with_other_settings_do_not_share_results(kit):
             "batch_meta.json", "config.20261201-000000.json", "friend_run.json", "results.jsonl"]
 
 
+def test_a_moved_endpoint_can_be_confirmed_and_resumed(kit):
+    """The same server behind a new address (a new port, a restarted pod) must not cost the finished problems."""
+    d = kit / "results" / "endpoint"
+    assert _endpoint(kit, "http://a:1")[0] == 0
+    for before_the_check in (False, True):
+        if before_the_check:
+            (d / "friend_run.json").unlink()
+        rc, out = _endpoint(kit, "http://b:1" if not before_the_check else "http://c:1")
+        assert rc == 2 and "only the address" in out
+        cmd = next(x for x in out.splitlines() if x.strip().startswith("echo "))
+        subprocess.run([BASH, "-c", cmd], check=True)
+        assert _endpoint(kit, "http://b:1" if not before_the_check else "http://c:1")[0] == 0
+    assert len((d / "results.jsonl").read_text().splitlines()) == 3
+    assert "only the address" not in _endpoint(kit, "http://d:1", "--max-tokens", "9")[1]
+
+
 def test_local_backends_compare_pack_adapter_and_omega(kit, tmp_path):
     text = SCRIPT.read_text()
     a = text.index("check_out_dirs() {")
