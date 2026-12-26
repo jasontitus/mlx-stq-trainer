@@ -60,6 +60,20 @@ def test_without_a_sandbox_the_tool_does_not_start(tool, args, tmp_path, monkeyp
         tool.run_py_sandboxed("print(1)")
 
 
+@pytest.mark.parametrize("vtype", ["py_assert", "py_perf"])
+def test_a_repair_that_exits_before_the_unit_tests_is_not_verified(vtype):
+    item = {"verify_type": vtype, "tests": "assert f(2) == 4", "naive_code": "import time\ndef f(x): time.sleep(.2)",
+            "bench": "f(2)"}
+    wrong, right = "def f(x):\n    return 5\n", "def f(x):\n    return 2 * x\n"
+    ends = ["import unittest\nif __name__ == '__main__':\n    unittest.main()", "sys.exit(0)"]
+    for end in ends:
+        ok, info = G.verify_item(item, f"```python\n{wrong}{end}\n```")
+        assert not ok
+    assert info["err"] == "exited before the end of the tests"
+    assert not G.verify_item(item, f"```python\n{wrong}```")[0]
+    assert G.verify_item(item, f"```python\n{right}```")[0]
+
+
 def _trace(must, answer):
     return G.verify_item({"verify_type": "exact_literals", "must_contain": must}, answer)[0]
 

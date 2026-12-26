@@ -3,8 +3,9 @@
 
 The prompt, code extraction, test decoding and grading are the looped-Qwen grader's
 (~/experiments/loopedqwen/scripts/eval_public_coding.py: build_lcb_prompt, extract_code, decode_lcb_tests,
-grade_livecodebench), copied unchanged except that every candidate program runs in a sandbox, because the code under
-test is model output: sandbox-exec on macOS (no network, writes only to the temp dirs), bubblewrap (`bwrap`) on Linux
+grade_livecodebench), copied unchanged except that a functional answer passes only if its program got past the last
+test case (an answer that exits early with status 0 passed until 2026-12: scores from before can be higher; --regrade
+shows by how much), and that every candidate program runs in a sandbox, because the code under test is model output: sandbox-exec on macOS (no network, writes only to the temp dirs), bubblewrap (`bwrap`) on Linux
 (no network, a private /tmp, and only the system libraries and this Python visible). It never inherits the operator's
 environment (API keys, HF_TOKEN). Without a working sandbox the tool stops before it sends or grades anything, unless
 --allow-unsandboxed (or LCB_ALLOW_UNSANDBOXED=1) says otherwise. This file stays self-contained: the pod scripts copy it
@@ -31,6 +32,7 @@ import os
 import pickle
 import random
 import re
+import secrets
 import site
 import subprocess
 import sys
@@ -197,6 +199,20 @@ def run_untrusted(argv, *, read=(), work=None, **kw):
     return subprocess.run(_sandbox_argv(kind, argv, read, work), env=_clean_env(), start_new_session=True, **kw)
 
 
+def with_end_marker(source):
+    """(source with a last step that prints a random marker, the marker). Exit status 0 alone does not say that the
+    tests after an answer ran: `if __name__ == "__main__": sys.exit(main())` in the answer ends the program before
+    them. The marker is written past print and sys.stdout, which the answer may have replaced; the source spells it
+    backwards, so that a program which only shows its own text does not show the marker."""
+    mark = secrets.token_hex(16)
+    return f"{source}\n__import__('os').write(1, b'\\n' + b'{mark[::-1]}'[::-1] + b'\\n')\n", mark
+
+
+def reached_end(proc, mark):
+    """Did the program of with_end_marker run through, tests included, and exit with 0?"""
+    return proc.returncode == 0 and mark in proc.stdout.splitlines()
+
+
 def _start_cost():
     """Seconds bubblewrap needs to start and stop a program right now, for the grader to add to its limits: a problem
     with 60 cases starts it 60 times. The shortest of three, so that a hiccup does not make the limits generous.
@@ -334,10 +350,11 @@ def grade_livecodebench(item: dict, code: Optional[str], timeout_s: float = 12.0
                   + "    _args = [_json.loads(_l) for _l in _tc['input'].splitlines() if _l.strip()]\n"
                   + "    _exp = _json.loads(_tc['output'])\n" + "    _got = _fn(*_args)\n"
                   + "    assert _eq(_got, _exp), f'{_got!r} != {_exp!r}'\n")
+        runner, mark = with_end_marker(runner)
         try:
             proc = run_untrusted([sys.executable, "-c", runner], input=json.dumps(tests), capture_output=True,
                                  text=True, timeout=timeout_s + start)
-            return proc.returncode == 0
+            return reached_end(proc, mark)
         except Exception:
             return False
     with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:

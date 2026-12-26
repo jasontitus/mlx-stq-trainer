@@ -143,6 +143,15 @@ def test_a_patch_that_hangs_fails_its_task_and_not_the_run(tmp_path, monkeypatch
     assert "timeout" in rows["hang"]["hidden_log"] and (summary["n"], summary["pass"]) == (3, 2)
 
 
+def test_code_that_exits_on_import_has_not_passed(tmp_path):
+    ws = _ws(tmp_path, "import sys\nOK = False\nprint('bye')\nsys.exit(0)\n")
+    for ok, out in (A._run_pytest_quiet(ws, "test_public.py"), A._grade_hidden(ws, "import mod\nassert mod.OK")):
+        assert not ok and out.split("\n", 1)[0] == "bye" and "exited before the end of the tests" in out
+    ws = _ws(tmp_path, "OK = True\n", "good")
+    assert A._run_pytest_quiet(ws, "test_public.py") == (True, "OK (1 tests passed)")  # the marker is not shown
+    assert A._grade_hidden(ws, "import mod\nassert mod.OK") == (True, "")
+
+
 def test_finished_tasks_survive_a_run_that_dies(tmp_path, monkeypatch):
     (tmp_path / "o").mkdir()
     (tmp_path / "o" / "results.jsonl").write_text("an earlier run\n")

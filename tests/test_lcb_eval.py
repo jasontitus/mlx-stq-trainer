@@ -47,6 +47,28 @@ def test_grader_stdin_and_functional():
     assert "class Solution" in E.build_lcb_prompt(_fn_item()) and "standard input" in E.build_lcb_prompt(_stdin_item())
 
 
+WRONG = "class Solution:\n    def add(self, a, b):\n        return a * b\n"
+
+
+@pytest.mark.parametrize("answer", [
+    WRONG + "def main():\n    pass\nif __name__ == '__main__':\n    sys.exit(main())",
+    WRONG + "exit()",
+    WRONG + "os._exit(0)",
+    "class Solution:\n    def add(self, a, b):\n        exit()",
+    WRONG + "for a in sys.orig_argv: print(a)\nprint(sys.stdin.read())\nexit()",  # shows all it was given
+])
+def test_an_answer_that_exits_before_the_tests_has_not_passed(answer):
+    assert not E.grade_livecodebench(_fn_item(), answer)
+
+
+@pytest.mark.parametrize("extra", ["print('no newline', end='')", "sys.stdout = open(os.devnull, 'w')", "print = None",
+                                   "if __name__ == '__main__':\n    print(Solution().add(1, 2))"])
+def test_what_an_answer_prints_does_not_hide_that_the_tests_ran(extra):
+    right = "class Solution:\n    def add(self, a, b):\n        return a + b\n"
+    assert E.grade_livecodebench(_fn_item(), right + extra)
+    assert not E.grade_livecodebench(_fn_item(), WRONG + extra)
+
+
 @needs_sandbox
 def test_model_code_is_sandboxed(tmp_path):
     srv = HTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)  # listening: only the sandbox can refuse the connection

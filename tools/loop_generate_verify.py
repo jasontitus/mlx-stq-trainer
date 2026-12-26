@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "bench"))
-from lcb_eval import require_sandbox, run_untrusted  # noqa: E402
+from lcb_eval import reached_end, require_sandbox, run_untrusted, with_end_marker  # noqa: E402
 
 CODE_BLOCK_RE = re.compile(r"```(?:python)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 THINK_TAG_RE = re.compile(r"^\s*<think>(.*?)</think>\s*(.*)$", re.DOTALL)
@@ -51,10 +51,17 @@ LCB_IMPORTS = (
 )
 
 
-def run_py_sandboxed(code: str, stdin_data: str = "", timeout_s: float = 6.0) -> tuple[bool, str, str]:
+def run_py_sandboxed(code: str, stdin_data: str = "", timeout_s: float = 6.0,
+                     to_the_end: bool = False) -> tuple[bool, str, str]:
+    """(exit 0, stdout, stderr). to_the_end: for code with tests after it, which an answer that exits skips."""
+    mark = None
+    if to_the_end:
+        code, mark = with_end_marker(code)
     argv = [sys.executable, "-I", "-c", code]
     try:
         proc = run_untrusted(argv, input=stdin_data, capture_output=True, text=True, timeout=timeout_s)
+        if mark and proc.returncode == 0 and not reached_end(proc, mark):
+            return False, proc.stdout, "exited before the end of the tests"
         return proc.returncode == 0, proc.stdout, proc.stderr[-400:]
     except subprocess.TimeoutExpired:
         return False, "", "timeout"
@@ -196,11 +203,13 @@ def verify_item(item: dict[str, Any], content: str) -> tuple[bool, dict[str, Any
         return True, {"cases_passed": len(item["io_cases"])}
 
     if vtype == "py_assert":
-        ok, _, err = run_py_sandboxed(LCB_IMPORTS + "\n" + code + "\n\n" + item["tests"], timeout_s=6.0)
+        ok, _, err = run_py_sandboxed(LCB_IMPORTS + "\n" + code + "\n\n" + item["tests"], timeout_s=6.0,
+                                      to_the_end=True)
         return ok, {"err": err} if not ok else {"asserts": "ok"}
 
     if vtype == "py_perf":
-        ok, _, err = run_py_sandboxed(LCB_IMPORTS + "\n" + code + "\n\n" + item["tests"], timeout_s=6.0)
+        ok, _, err = run_py_sandboxed(LCB_IMPORTS + "\n" + code + "\n\n" + item["tests"], timeout_s=6.0,
+                                      to_the_end=True)
         if not ok:
             return False, {"reason": "unit_test_fail", "err": err}
         naive_bench = (
