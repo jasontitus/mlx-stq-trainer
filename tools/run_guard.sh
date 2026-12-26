@@ -27,7 +27,13 @@ term() {
 live() { kill -0 \$1 2>/dev/null || return 1; s="\$(ps -o stat= -p \$1 2>/dev/null)"; [ "\${s#Z}" = "\$s" ]; }  # no zombie
 trainer() { live $TP || return 1; case "\$(ps -o command= -p $TP 2>/dev/null)" in ''|*r0_train.py*) return 0 ;; esac; return 1; }
 run() { if [ -n "$TP" ]; then trainer; else live $WRAP; fi; }
-if live $WRAP; then kill -TERM $WRAP; elif run; then kill -TERM $TP; fi
+# after an outage the wrapper's pid can belong to anything: it is the wrapper only while the trainer descends from it
+wrapper() {
+  p="$TP"; [ -n "\$p" ] || return 0
+  while [ "\${p:-0}" -gt 1 ]; do p="\$(ps -o ppid= -p \$p 2>/dev/null | tr -d ' ')"; [ "\$p" != $WRAP ] || return 0; done
+  return 1
+}
+if run; then if wrapper; then kill -TERM $WRAP; else kill -TERM $TP; fi; fi
 i=0
 while run; do
   i=\$((i + 1))

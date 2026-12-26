@@ -176,3 +176,34 @@ def test_red_reference_old_pattern_misses_a_capacity_trainer(tmp_path):
     new = subprocess.run(["pgrep", "-f", "r0_train.py"], capture_output=True, text=True)
     w.wait(timeout=30)
     assert old.returncode == 1 and new.returncode == 0
+
+
+# stands in for ssh: the first sample takes 5 s and is lost, and from then on the wrapper's pid is another process's
+RECYCLED = r'''#!/bin/bash
+c="$(cat "$0.calls" 2>/dev/null || echo 0)"; echo $((c + 1)) > "$0.calls"
+[ "$c" -ge 1 ] || exec "$@"
+[ "$c" -ge 2 ] || { sleep 5; exit 255; }
+sed "s/\b$OLD_PID\b/$NEW_PID/g" | "$@"
+'''
+
+
+@pytest.mark.parametrize("steps", [60, 3])
+def test_a_stranger_with_the_wrappers_pid_is_left_alone(tmp_path, steps):
+    """A stop is repeated for up to 30 min: by then the wrapper can be gone and its pid given to something else. With 60
+    steps the trainer still runs and must be stopped, with 3 it has ended on its own meanwhile."""
+    import threading
+    run, w = _start(tmp_path, steps, 0)
+    threading.Thread(target=w.wait, daemon=True).start()
+    stranger = subprocess.Popen(["sleep", "60"])
+    (tmp_path / "conn.sh").write_text(RECYCLED)
+    try:
+        g = _guard(tmp_path, run, w.pid, {}, GUARD_EXEC=f"/bin/bash {tmp_path / 'conn.sh'}", OLD_PID=str(w.pid),
+                   NEW_PID=str(stranger.pid))
+        alive = _alive(run)
+        if alive:
+            os.kill(int((run / "trainer.pid").read_text()), 9)
+        assert not alive and (run / "FINISHED").exists() == (steps == 3), g.stdout
+        assert stranger.poll() is None and g.returncode == 3, g.stdout
+    finally:
+        stranger.kill()
+        stranger.wait()
