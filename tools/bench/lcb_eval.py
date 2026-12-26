@@ -197,6 +197,20 @@ def run_untrusted(argv, *, read=(), work=None, **kw):
     return subprocess.run(_sandbox_argv(kind, argv, read, work), env=_clean_env(), start_new_session=True, **kw)
 
 
+def _start_cost():
+    """Seconds bubblewrap needs to start and stop a program right now, for the grader to add to its limits: a problem
+    with 60 cases starts it 60 times. The shortest of three, so that a hiccup does not make the limits generous.
+    sandbox-exec has always been inside the limits: it stays there."""
+    if sandbox_kind() != "bwrap":
+        return 0.0
+    took = []
+    for _ in range(3):
+        t0 = time.perf_counter()
+        run_untrusted(["/bin/sh", "-c", ":"], capture_output=True)
+        took.append(time.perf_counter() - t0)
+    return min(took)
+
+
 class _NoGlobals(pickle.Unpickler):
     """The private tests are a pickled str. A pickle that names any class or function could run code here, on load."""
 
@@ -299,6 +313,7 @@ def grade_livecodebench(item: dict, code: Optional[str], timeout_s: float = 12.0
     tests = decode_lcb_tests(item)
     if not tests:
         return False
+    start = _start_cost()
     if tests[0].get("testtype", "stdin") == "functional":
         meta = json.loads(item["metadata"]) if isinstance(item["metadata"], str) else (item["metadata"] or {})
         fn_name = meta.get("func_name")
@@ -321,7 +336,7 @@ def grade_livecodebench(item: dict, code: Optional[str], timeout_s: float = 12.0
                   + "    assert _eq(_got, _exp), f'{_got!r} != {_exp!r}'\n")
         try:
             proc = run_untrusted([sys.executable, "-c", runner], input=json.dumps(tests), capture_output=True,
-                                 text=True, timeout=timeout_s)
+                                 text=True, timeout=timeout_s + start)
             return proc.returncode == 0
         except Exception:
             return False
@@ -335,8 +350,9 @@ def grade_livecodebench(item: dict, code: Optional[str], timeout_s: float = 12.0
             rem = deadline - time.perf_counter()
             if rem <= 0.1:
                 return False
+            deadline += start
             proc = run_untrusted([sys.executable, script_path], read=[script_path], input=tc["input"],
-                                 capture_output=True, text=True, timeout=min(per_case_to, rem))
+                                 capture_output=True, text=True, timeout=min(per_case_to, rem) + start)
             if proc.returncode != 0 or not _stdout_matches(proc.stdout, tc["output"]):
                 return False
         return True

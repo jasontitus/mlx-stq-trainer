@@ -110,6 +110,20 @@ def test_linux_sandbox_starts_a_python_behind_links(tmp_path, monkeypatch):
         assert (p.returncode, p.stdout) == (0, "1\n"), (name, p.stderr)
 
 
+def test_the_start_of_the_linux_sandbox_is_not_charged_to_the_answer(monkeypatch):
+    """A problem has 12 s for all its cases, and each starts a sandbox. With many cases that took seconds of the 12."""
+    start = {"s": 0.4}
+    monkeypatch.setattr(E, "sandbox_kind", lambda *a: "bwrap")
+    monkeypatch.setattr(E, "_sandbox_argv", lambda kind, argv, read=(), work=None: [
+        "/bin/sh", "-c", f'sleep {start["s"]}; exec "$@"', "sh", *argv])
+    case = {"input": "1 2\n", "output": "3\n", "testtype": "stdin"}
+    item = dict(_stdin_item(), public_test_cases=json.dumps([case] * 6))
+    assert E.grade_livecodebench(item, ADD, timeout_s=2.0)
+    assert not E.grade_livecodebench(item, "import time\ntime.sleep(1)\n" + ADD, timeout_s=2.0)  # its own time counts
+    start["s"] = 2.0
+    assert E.grade_livecodebench(_fn_item(), "class Solution:\n    def add(self, a, b):\n        return a + b", timeout_s=2.0)
+
+
 def test_model_code_does_not_inherit_the_environment(monkeypatch):
     monkeypatch.setenv("HF_TOKEN", "not-a-real-token")
     p = E.run_untrusted([sys.executable, "-c", "import os\nprint(sorted(os.environ))"], capture_output=True, text=True,
