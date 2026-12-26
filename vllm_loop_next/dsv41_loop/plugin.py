@@ -60,6 +60,7 @@ Environment variables:
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 import math
 import os
@@ -1021,6 +1022,17 @@ def _install_admission_check(cfg: LoopRuntimeConfig) -> None:
     EngineCore.preprocess_add_request = preprocess_add_request
 
 
+def _has_sm121_model() -> bool:
+    """Whether this vLLM ships the `spark-ds41f` fork's `deepseek_v4_1` package (standard builds have `deepseek_v41`)."""
+    name = "vllm.models.deepseek_v4_1.nvidia.model"
+    try:
+        return importlib.util.find_spec(name) is not None
+    except ModuleNotFoundError as e:  # find_spec imports the parent packages, and raises when one is missing
+        if e.name and name.startswith(e.name):
+            return False
+        raise
+
+
 def register() -> None:
     """vLLM general plugin entry point."""
     global _REGISTERED
@@ -1077,15 +1089,15 @@ def register() -> None:
         _install_admission_check(cfg)
 
     if current_platform.is_device_capability_family(120):
-        try:
-            import importlib.util
-            if importlib.util.find_spec("vllm.models.deepseek_v4_1.nvidia.model") is not None:
+        if _has_sm121_model():
+            try:
                 from .sm121_tilelang import register_sm121
                 register_sm121(cfg, bundle)
                 return
-        except Exception:
-            logger.exception("dsv41_loop: failed while installing SM121 TileLang hooks")
-            raise
+            except Exception:
+                logger.exception("dsv41_loop: failed while installing SM121 TileLang hooks")
+                raise
+        logger.info("dsv41_loop: this vLLM has no deepseek_v4_1 (SM121 TileLang) model; using the generic hooks.")
 
     # P0-5 fix: prevent MegaMoE from fusing shared_experts away before model init.
     import vllm.envs as vllm_envs

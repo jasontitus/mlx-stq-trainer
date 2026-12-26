@@ -141,3 +141,36 @@ def test_invalid_override_never_raises_in_the_worker(vllm, which, caplog):
     state.add_request(8, _req(8, {"loop_depth": 2}))
     assert state._dsv41_phase_tracker.get_request_state("r8")[2].depth == 2
     assert state.added == ["r0", "r1", "r2", "r3", "r8"]
+
+
+def _on_sm12x(monkeypatch):
+    calls = []
+    monkeypatch.setattr(sys.modules["vllm.platforms"].current_platform, "is_device_capability_family",
+                        lambda family: family == 120)
+    monkeypatch.setattr(sm121_tilelang, "register_sm121", lambda cfg, bundle: calls.append(cfg.depth))
+    return calls
+
+
+def test_sm12x_without_the_fork_package_uses_the_generic_hooks(vllm, monkeypatch):
+    calls = _on_sm12x(monkeypatch)
+    mod = sys.modules["vllm.models.deepseek_v41.nvidia.model"]
+    before = mod.DeepseekV4Model.forward
+    plugin.register()
+    assert calls == [] and mod.DeepseekV4Model.forward is not before
+
+
+def test_sm12x_with_the_fork_package_uses_the_sm121_hooks(vllm, monkeypatch):
+    calls = _on_sm12x(monkeypatch)
+    vllm("vllm.models.deepseek_v4_1.nvidia.model")
+    plugin.register()
+    assert calls == [3]
+
+
+def test_sm12x_a_broken_fork_package_is_not_mistaken_for_a_missing_one(vllm, monkeypatch, tmp_path):
+    _on_sm12x(monkeypatch)
+    pkg = tmp_path / "deepseek_v4_1"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("import surely_not_installed\n")
+    monkeypatch.setattr(sys.modules["vllm.models"], "__path__", [str(tmp_path)])
+    with pytest.raises(ModuleNotFoundError, match="surely_not_installed"):
+        plugin.register()
