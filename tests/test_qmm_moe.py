@@ -427,3 +427,38 @@ def test_auto_budget_qmm_layers_prioritizes_core():
     )
     assert len(p64) == 6 and p64.issubset(set(core))
     assert p64 | s64 == set(all_layers) and not (p64 & s64)
+
+
+def test_stq_pack_with_an_index_is_not_taken_for_mxfp4(tmp_path, monkeypatch):
+    """A complete STQ pack, and the view that prefix/root_view.py builds of it, has model.safetensors.index.json too."""
+    from exl3_mlx import stqtrain
+    stq_names = {"layers.36.attn.wq_a.trellis": "model-layer-36.safetensors",
+                 "model.layers.36.mlp.switch_mlp.w1.g0.trellis": "model-layer-36.safetensors"}
+    mxfp4_names = {"layers.36.attn.wq_a.weight": "a", "layers.36.ffn.experts.0.w1.weight": "a", "layers.36.ffn.experts.0.w1.scale": "a"}
+
+    def pack(name, cfg, names):
+        d = tmp_path / name
+        d.mkdir()
+        if cfg is not None:
+            (d / "config.json").write_text(json.dumps(cfg))
+        if names is not None:
+            (d / "model.safetensors.index.json").write_text(json.dumps({"weight_map": names}))
+        return d
+
+    n = 40
+    text = {"compress_ratios": [1] * n, "kv_source_layer_ids": [20], "engram_layer_ids": [1, 14]}
+    quant = {"trunk_quant": {"which": "trunk"}, "expert_quant": {"which": "expert"}}
+    stq_pack = pack("stq", {**text, **quant}, stq_names)
+    assert not qmm_moe.is_mxfp4_checkpoint(stq_pack)
+    assert not qmm_moe.is_mxfp4_checkpoint(pack("nested", {"text_config": {**text, **quant}}, stq_names))
+    assert not qmm_moe.is_mxfp4_checkpoint(pack("names", None, stq_names))
+    assert not qmm_moe.is_mxfp4_checkpoint(pack("no-index", {**text, **quant}, None))
+    assert qmm_moe.is_mxfp4_checkpoint(pack("mxfp4", {"text_config": text}, mxfp4_names))
+
+    # and the trainer's Model reads such a pack as STQ
+    monkeypatch.setattr(stqtrain.stq, "quant_from_config", lambda path, which: which)
+    monkeypatch.setattr(stqtrain, "LayerWeights", lambda d, L, cfg, trunk, expert: (L, trunk, expert))
+    monkeypatch.setattr(stqtrain, "head_dense", lambda path, trunk: mx.zeros((1,)))
+    monkeypatch.setattr(stqtrain.stq, "read_tensor", lambda path, name: mx.zeros((1,)))
+    model = stqtrain.Model(stq_pack)
+    assert model.weights[36] == (36, "trunk_quant", "expert_quant")

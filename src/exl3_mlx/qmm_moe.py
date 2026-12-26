@@ -1007,7 +1007,17 @@ class MXFP4PrefixWeights:
 
 
 def is_mxfp4_checkpoint(pack_dir: str | Path) -> bool:
-    return (Path(pack_dir) / "model.safetensors.index.json").exists()
+    """True for the released MXFP4/FP8 weights. A complete STQ pack (and its prefix view) has an index file as well."""
+    index = Path(pack_dir) / "model.safetensors.index.json"
+    if not index.exists():
+        return False
+    config = Path(pack_dir) / "config.json"
+    if config.exists():
+        cfg = json.loads(config.read_text())
+        if any(k in c for c in (cfg, cfg.get("text_config") or {}) for k in ("trunk_quant", "expert_quant")):
+            return False
+    names = json.loads(index.read_text())["weight_map"]
+    return any(".ffn.experts." in n and n.endswith(".scale") for n in names)
 
 
 def load_mxfp4_head_norm(index: _SafetensorIndex) -> tuple[mx.array, mx.array]:
