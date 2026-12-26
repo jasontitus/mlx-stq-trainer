@@ -131,6 +131,10 @@ drv=$(timeout 20 nvidia-smi --query-gpu=driver_version --format=csv,noheader | h
 [[ $drv =~ ^[0-9]+$ ]] && [ "$drv" -ge 580 ] || { log "driver '$drv' < 580 (or nvidia-smi failed)"; finish 2; }
 ng=$(timeout 20 nvidia-smi -L | wc -l); [ "$ng" -ge 4 ] || { log "$ng GPUs < 4"; finish 2; }
 free_gb=$(df -BG --output=avail /workspace | tail -1 | tr -dc 0-9); [ "$free_gb" -ge 600 ] || { log "disk ${free_gb}G < 600G"; finish 2; }
+# the grader refuses to run generated code without a sandbox: learn that here, not after the download and two servers
+if grep -q -- --check-sandbox $W/lcb/lcb_eval.py; then
+  python3 $W/lcb/lcb_eval.py --check-sandbox || { log "no sandbox for the generated code (see above)"; finish 2; }
+fi
 log "host RAM $(free -g | awk '/Mem:/ {print $2}') GB, disk ${free_gb} GB, $ng GPUs"
 
 log "P1 install"

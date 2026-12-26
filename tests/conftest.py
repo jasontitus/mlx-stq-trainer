@@ -17,3 +17,10 @@ def _power_ok(monkeypatch, request):
         monkeypatch.setattr(pw, "preflight", lambda *a, **k: None)
         monkeypatch.setattr(pw, "midrun", lambda *a, **k: None)
         monkeypatch.setattr(pw, "record", lambda *a, **k: {"test": True})
+
+
+@pytest.fixture
+def trusted_programs(monkeypatch):
+    """For tests that grade programs written in the test itself: run them even where no sandbox works. A test about the
+    sandbox must not use it as its proof (it asks lcb_eval.sandbox_kind() and skips)."""
+    monkeypatch.setenv("LCB_ALLOW_UNSANDBOXED", "1")

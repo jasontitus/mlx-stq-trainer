@@ -31,6 +31,11 @@ trap stop_server EXIT INT TERM HUP
 
 mkdir -p "$R/logs"
 
+# The grader refuses to run generated code without a sandbox: learn that before a server loads the model.
+if grep -q -- --check-sandbox "$W/bundle/lcb_eval.py"; then
+  python "$W/bundle/lcb_eval.py" --check-sandbox || { log "FATAL: no sandbox for the generated code (see above)"; exit 2; }
+fi
+
 EXTRA_DIST=()
 if command -v ray >/dev/null 2>&1 && ray status >/dev/null 2>&1; then
   NGPU=$(ray status 2>/dev/null | awk '/GPU/ {split($1,a,"/"); print int(a[2]); exit}')

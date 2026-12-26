@@ -226,6 +226,11 @@ else
   PY="$VENV/bin/python"
 fi
 
+# The grader refuses to run generated code without a sandbox: learn that before a server loads the model.
+if grep -q -- --check-sandbox "$LCB_EVAL"; then
+  "$PY" "$LCB_EVAL" --check-sandbox || { echo "FATAL: no sandbox for the generated code (see above)" >&2; exit 2; }
+fi
+
 # ---- 3. Resolve checkpoint (skipped when --endpoint targets an already-running server) ----
 resolve_ckpt() {
   local arg="$1"

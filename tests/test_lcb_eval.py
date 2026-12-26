@@ -1,8 +1,11 @@
 """tools/bench/lcb_eval.py: the looped-Qwen LiveCodeBench grader (functional + stdin), the sandbox around model code,
 the stratified subset, and one end-to-end run against a fake OpenAI chat server."""
 import json
+import os
+import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -10,6 +13,10 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools" / "bench"))
 import lcb_eval as E  # noqa: E402
+
+pytestmark = pytest.mark.usefixtures("trusted_programs")
+needs_sandbox = pytest.mark.skipif(E.sandbox_kind() is None, reason="no working sandbox (sandbox-exec or bwrap) here")
+ADD = "a,b=map(int,input().split())\nprint(a+b)"
 
 
 def _stdin_item(qid="s1", difficulty="medium", platform="atcoder"):
@@ -37,14 +44,92 @@ def test_grader_stdin_and_functional():
     assert "class Solution" in E.build_lcb_prompt(_fn_item()) and "standard input" in E.build_lcb_prompt(_stdin_item())
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="sandbox-exec is macOS only")
+@needs_sandbox
 def test_model_code_is_sandboxed(tmp_path):
-    net = ("import socket\ns=socket.create_connection(('1.1.1.1',53),timeout=2)\n"
-           "a,b=map(int,input().split())\nprint(a+b)")
-    assert not E.grade_livecodebench(_stdin_item(), net)  # no network
+    srv = HTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)  # listening: only the sandbox can refuse the connection
+    try:
+        net = f"import socket\nsocket.create_connection(('127.0.0.1',{srv.server_port}),timeout=2).close()\n" + ADD
+        assert not E.grade_livecodebench(_stdin_item(), net)  # no network
+    finally:
+        srv.server_close()
     target = Path.home() / f".lcb_sandbox_probe_{tmp_path.name}"
-    write = f"open({str(target)!r},'w').write('x')\na,b=map(int,input().split())\nprint(a+b)"
-    assert not E.grade_livecodebench(_stdin_item(), write) and not target.exists()  # no writes outside temp
+    try:
+        write = f"open({str(target)!r},'w').write('x')\n" + ADD
+        assert not E.grade_livecodebench(_stdin_item(), write) and not target.exists()  # no writes outside temp
+    finally:
+        target.unlink(missing_ok=True)
+    assert E.grade_livecodebench(_stdin_item(), "import tempfile\ntempfile.TemporaryFile().write(b'x')\n" + ADD)
+
+
+@pytest.mark.skipif(E.sandbox_kind() != "bwrap", reason="the Linux sandbox")
+def test_linux_sandbox_hides_files_processes_and_privileges(tmp_path):
+    secret = tmp_path / "secret"
+    secret.write_text("x")
+    probe = ("import json,os\nst=open('/proc/self/status').read().split()\n"
+             f"print(json.dumps([os.path.exists({str(secret)!r}), os.path.exists({str(Path(__file__))!r}),"
+             "st[st.index('CapEff:')+1].strip('0'), len([p for p in os.listdir('/proc') if p.isdigit()])]))")
+    p = E.run_untrusted([sys.executable, "-c", probe], capture_output=True, text=True, timeout=30)
+    seen, own_repo, caps, procs = json.loads(p.stdout)
+    assert not seen and not own_repo and caps == "" and procs <= 2
+    t0 = time.perf_counter()
+    fork = "import os,time\nos.fork()\ntime.sleep(60)"
+    with pytest.raises(subprocess.TimeoutExpired):
+        E.run_untrusted([sys.executable, "-c", fork], capture_output=True, text=True, timeout=1)
+    assert time.perf_counter() - t0 < 10  # the child holding the pipes died with the sandbox
+
+
+def test_model_code_does_not_inherit_the_environment(monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", "not-a-real-token")
+    p = E.run_untrusted([sys.executable, "-c", "import os\nprint(sorted(os.environ))"], capture_output=True, text=True,
+                        timeout=30)
+    assert p.returncode == 0 and "HF_TOKEN" not in p.stdout
+
+
+def test_no_sandbox_refuses_instead_of_grading(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv(E.ALLOW_ENV)
+    monkeypatch.setattr(E, "sandbox_kind", lambda: None)
+    monkeypatch.setattr(E, "chat", lambda *a: pytest.fail("a request was sent"))
+    with pytest.raises(E.SandboxUnavailable, match="--allow-unsandboxed"):  # and not a failed answer
+        E.grade_livecodebench(_stdin_item(), ADD)
+    probs = tmp_path / "p.jsonl"
+    probs.write_text(json.dumps(_stdin_item("a")) + "\n")
+    args = ["--problems", str(probs), "--model", "m", "--out", str(tmp_path / "o")]
+    for extra in ([], ["--regrade"]):
+        if extra:
+            (tmp_path / "o" / "results.jsonl").write_text("")
+        with pytest.raises(SystemExit) as ex:
+            E.main(args + extra)
+        assert ex.value.code not in (0, None)
+    with pytest.raises(SystemExit):
+        E.main(["--check-sandbox"])
+    monkeypatch.setenv(E.ALLOW_ENV, "0")  # (so that monkeypatch restores what the flag sets)
+    E.main(["--check-sandbox", "--allow-unsandboxed"])
+    out = capsys.readouterr()
+    assert "sandbox: none" in out.out and "WITHOUT a sandbox" in out.err
+    assert E.grade_livecodebench(_stdin_item(), ADD)
+
+
+def test_a_sandbox_that_cannot_start_does_not_count(tmp_path, monkeypatch):
+    fake = tmp_path / "bwrap"
+    fake.write_text("#!/bin/sh\necho 'bwrap: No permissions to create new namespace' >&2\nexit 1\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(E.sys, "platform", "linux")
+    E._probe.cache_clear()
+    try:
+        assert E.sandbox_kind() is None
+        monkeypatch.delenv(E.ALLOW_ENV)
+        with pytest.raises(E.SandboxUnavailable, match="No permissions to create new namespace"):  # says why
+            E.require_sandbox()
+    finally:
+        E._probe.cache_clear()
+
+
+def test_macos_profile_with_a_workspace_allows_writes_only_there(tmp_path):
+    argv = E._sandbox_argv("sandbox-exec", ["py"], work=tmp_path)
+    assert argv[0] == "/usr/bin/sandbox-exec" and argv[-1] == "py" and "(deny network*)(deny file-write*)" in argv[2]
+    assert argv[2].count("subpath") == 1 and f'(subpath "{tmp_path.resolve()}")' in argv[2]
+    assert E._sandbox_argv("sandbox-exec", ["py"])[2] == E.SANDBOX
 
 
 def test_subset_is_stratified_and_deterministic():
@@ -188,3 +273,40 @@ def test_summary_counts_empty_answers_and_lenient_passes():
                content="", passed_lenient=True)]
     s = L.summarize(rs)
     assert s["pass"] == 1 and s["pass_lenient"] == 2 and s["empty_answers"] == 1
+
+
+@pytest.mark.parametrize("script,grader", [("tools/friend_eval/run_friend_eval", "bench_data"),
+                                           ("vllm_loop/scripts/run_vllm_fullres_eval.sh", "bundle"),
+                                           ("vllm_looped_dsv41/run/run_main.sh", "lcb")])
+def test_run_scripts_check_the_sandbox_before_they_load_a_model(tmp_path, script, grader):
+    """Each script, with a grader that reports no sandbox, stops with exit 2 before any server or download. A grader
+    copy from before --check-sandbox is not asked."""
+    root = Path(__file__).resolve().parent.parent
+    w = tmp_path / "w"
+    (w / grader).mkdir(parents=True)
+    text = (root / script).read_text()
+    run = w / "run.sh"
+    if "MAIN_DIR" in text:  # its earlier P0 checks (driver, GPUs, disk) want the pod: keep only the sandbox one
+        a = text.index("if grep -q -- --check-sandbox")
+        text = 'W=$MAIN_DIR; log() { echo "$*"; }; finish() { exit "$1"; }\n' + text[a:text.index("\nfi\n", a) + 4]
+        text += "vllm serve\n"
+    run.write_text(text)
+    calls = tmp_path / "calls"
+    stub = tmp_path / "bin"
+    stub.mkdir()
+    for name in ("vllm", "ray", "nvidia-smi", "curl", "xattr", "uv"):
+        (stub / name).write_text(f"#!/bin/sh\necho {name} >> {calls}\nexit 1\n")
+        (stub / name).chmod(0o755)
+    for name in ("python", "python3"):
+        (stub / name).symlink_to(sys.executable)
+    for f in ("problems_lcb60_plus.jsonl", "all33.txt"):
+        (w / grader / f).write_text("")
+    env = {"PATH": f"{stub}{os.pathsep}/usr/bin:/bin", "HOME": str(tmp_path), "W": str(w), "MAIN_DIR": str(w)}
+    go = lambda: subprocess.run(["bash", str(run), *(["--endpoint", "http://x"] if "friend" in script else [])],  # noqa: E731
+                                env=env, capture_output=True, text=True, timeout=60)
+    (w / grader / "lcb_eval.py").write_text("import sys\nassert sys.argv[1:] == ['--check-sandbox']\nsys.exit('none')\n")
+    p = go()
+    assert p.returncode == 2 and "no sandbox for the generated code" in p.stdout + p.stderr
+    assert not calls.exists()
+    (w / grader / "lcb_eval.py").write_text("raise SystemExit(0)\n")
+    assert "no sandbox for the generated code" not in go().stdout

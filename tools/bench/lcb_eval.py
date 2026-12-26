@@ -3,8 +3,13 @@
 
 The prompt, code extraction, test decoding and grading are the looped-Qwen grader's
 (~/experiments/loopedqwen/scripts/eval_public_coding.py: build_lcb_prompt, extract_code, decode_lcb_tests,
-grade_livecodebench), copied unchanged except that every candidate program runs under macOS sandbox-exec (no network,
-writes only to the temp dir) — the code under test is model output.
+grade_livecodebench), copied unchanged except that every candidate program runs in a sandbox, because the code under
+test is model output: sandbox-exec on macOS (no network, writes only to the temp dirs), bubblewrap (`bwrap`) on Linux
+(no network, a private /tmp, and only the system libraries and this Python visible). It never inherits the operator's
+environment (API keys, HF_TOKEN). Without a working sandbox the tool stops before it sends or grades anything, unless
+--allow-unsandboxed (or LCB_ALLOW_UNSANDBOXED=1) says otherwise. This file stays self-contained: the pod scripts copy it
+alone, and the other tools that run generated code (agentic_tool_eval, loop_generate_verify, loop_build_r5_prompts)
+import run_untrusted from here.
 
 DeepSeek settings (docs/LOOP_SFT_PILOT_2026-11-27.md): reasoning_effort high, max_tokens 32768, temperature 1.0,
 top_p 1.0, a fixed seed, ONE request at a time (sushi gains nothing from concurrency). Cap hits (finish_reason "length")
@@ -18,10 +23,13 @@ from __future__ import annotations
 
 import argparse
 import base64
+import functools
 import json
+import os
 import pickle
 import random
 import re
+import site
 import subprocess
 import sys
 import tempfile
@@ -46,10 +54,103 @@ SANDBOX = ("(version 1)(allow default)(deny network*)(deny file-write*)"
            "(allow file-write* (subpath \"/private/tmp\") (subpath \"/private/var/folders\") (literal \"/dev/null\"))")
 
 
-def _run(argv, **kw):
-    if sys.platform == "darwin":
-        argv = ["/usr/bin/sandbox-exec", "-p", SANDBOX, *argv]
-    return subprocess.run(argv, **kw)
+ALLOW_ENV = "LCB_ALLOW_UNSANDBOXED"
+# what generated code may see of our environment: nothing that can hold a secret
+ENV_KEEP = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "LD_LIBRARY_PATH", "PYTHONPATH",
+            "PYTHONHASHSEED", "PYTHONUTF8", "PYTHONIOENCODING", "PYTHONDONTWRITEBYTECODE")
+
+
+class SandboxUnavailable(SystemExit):
+    """No sandbox and no permission to go without. A SystemExit, so that a grader's `except Exception` can never turn
+    it into a wrong answer."""
+
+
+def _python_dirs():
+    """The directories this Python needs (interpreter, standard library, site-packages), outermost only."""
+    exe = Path(sys.executable)
+    dirs = {Path(sys.prefix), Path(sys.base_prefix), Path(sys.exec_prefix), Path(sys.base_exec_prefix)}
+    dirs |= {d.resolve() for d in dirs} | {exe.resolve().parent.parent}
+    if site.ENABLE_USER_SITE:
+        dirs.add(Path(site.getusersitepackages()))
+    dirs = {d for d in dirs if d.is_dir() and d not in (Path("/"), Path.home())}
+    return sorted(str(d) for d in dirs if not any(up in dirs for up in d.parents))
+
+
+def _bwrap_argv(argv, read, work):
+    cmd = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL"]
+    for d in ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc/alternatives", "/etc/ld.so.cache",
+              "/etc/localtime"):
+        cmd += ["--ro-bind-try", d, d]
+    cmd += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
+    for d in (*_python_dirs(), *map(str, read)):
+        cmd += ["--ro-bind", d, d]
+    if work is not None:
+        cmd += ["--bind", str(work), str(work)]
+    return [*cmd, "--setenv", "TMPDIR", "/tmp", "--chdir", str(work) if work is not None else "/tmp", *argv]
+
+
+def _sandbox_argv(kind, argv, read=(), work=None):
+    """argv inside the sandbox `kind`. read: extra files the program may read. work: the ONLY directory it may write
+    (its working directory); without it, macOS allows the temp dirs and Linux a private /tmp."""
+    if kind == "bwrap":
+        return _bwrap_argv(argv, read, work)
+    if kind == "sandbox-exec":
+        profile = SANDBOX
+        if work is not None:  # the real path: /var and /tmp are links into /private
+            real = str(Path(work).resolve()).replace("\\", "\\\\").replace('"', '\\"')
+            profile = ("(version 1)(allow default)(deny network*)(deny file-write*)"
+                       f"(allow file-write* (subpath \"{real}\") (literal \"/dev/null\"))")
+        return ["/usr/bin/sandbox-exec", "-p", profile, *argv]
+    return list(argv)
+
+
+def _clean_env():
+    return {k: os.environ[k] for k in ENV_KEEP if k in os.environ}
+
+
+@functools.lru_cache(maxsize=None)
+def _probe():
+    """(the sandbox that runs a trivial program here or None, why not). The trial matters: a sandbox that cannot start
+    (no user namespaces in a container, say) would otherwise score every answer as wrong."""
+    kind = "sandbox-exec" if sys.platform == "darwin" else "bwrap"
+    try:
+        p = subprocess.run(_sandbox_argv(kind, [sys.executable, "-c", "print(6 * 7)"]), capture_output=True, text=True,
+                           timeout=60, env=_clean_env())
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, str(e)
+    if p.returncode == 0 and p.stdout.strip() == "42":
+        return kind, ""
+    return None, f"{kind} failed: {p.stderr.strip()[-300:]}"
+
+
+def sandbox_kind():
+    """'sandbox-exec' (macOS) or 'bwrap' when it works on this machine, else None."""
+    return _probe()[0]
+
+
+def require_sandbox(allow_unsandboxed=False):
+    """Call before any work: the sandbox's name, or 'none' with a warning when the operator allowed that; else stop."""
+    if allow_unsandboxed:
+        os.environ[ALLOW_ENV] = "1"
+    kind = sandbox_kind()
+    if kind is None and os.environ.get(ALLOW_ENV) != "1":
+        raise SandboxUnavailable(
+            f"no working sandbox for generated code [{_probe()[1]}] (macOS: sandbox-exec; Linux: install bubblewrap, and allow user "
+            f"namespaces if this is a container). --allow-unsandboxed or {ALLOW_ENV}=1 runs it anyway, with your "
+            "files and network open to it: only on a throwaway machine that holds no credentials.")
+    if kind is None:
+        print("WARNING: generated code runs WITHOUT a sandbox (allowed by the operator)", file=sys.stderr, flush=True)
+    return kind or "none"
+
+
+def run_untrusted(argv, *, read=(), work=None, **kw):
+    """subprocess.run for generated code: sandboxed (see _sandbox_argv), and never with our environment."""
+    kind = sandbox_kind()
+    if kind is None and os.environ.get(ALLOW_ENV) != "1":
+        require_sandbox()  # raises
+    if work is not None:
+        kw["cwd"] = str(work)
+    return subprocess.run(_sandbox_argv(kind, argv, read, work), env=_clean_env(), **kw)
 
 
 # ---- looped-Qwen grader (unchanged logic) --------------------------------------------------------------------------
@@ -168,8 +269,8 @@ def grade_livecodebench(item: dict, code: Optional[str], timeout_s: float = 12.0
                   + "    _exp = _json.loads(_tc['output'])\n" + "    _got = _fn(*_args)\n"
                   + "    assert _eq(_got, _exp), f'{_got!r} != {_exp!r}'\n")
         try:
-            proc = _run([sys.executable, "-c", runner], input=json.dumps(tests), capture_output=True, text=True,
-                        timeout=timeout_s)
+            proc = run_untrusted([sys.executable, "-c", runner], input=json.dumps(tests), capture_output=True,
+                                 text=True, timeout=timeout_s)
             return proc.returncode == 0
         except Exception:
             return False
@@ -183,8 +284,8 @@ def grade_livecodebench(item: dict, code: Optional[str], timeout_s: float = 12.0
             rem = deadline - time.perf_counter()
             if rem <= 0.1:
                 return False
-            proc = _run([sys.executable, script_path], input=tc["input"], capture_output=True, text=True,
-                        timeout=min(per_case_to, rem))
+            proc = run_untrusted([sys.executable, script_path], read=[script_path], input=tc["input"],
+                                 capture_output=True, text=True, timeout=min(per_case_to, rem))
             if proc.returncode != 0 or not _stdout_matches(proc.stdout, tc["output"]):
                 return False
         return True
@@ -267,7 +368,7 @@ def summarize(results):
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("--problems", required=True, help="LiveCodeBench jsonl (e.g. loopedqwen data/public_benchmarks/test6.jsonl)")
+    ap.add_argument("--problems", default=None, help="LiveCodeBench jsonl (e.g. loopedqwen data/public_benchmarks/test6.jsonl)")
     ap.add_argument("--select", type=int, default=0, help="write a stratified subset of this size and exit")
     ap.add_argument("--select-out", default=None)
     ap.add_argument("--select-seed", type=int, default=20261127)
@@ -291,7 +392,16 @@ def main(argv=None):
                     "time, then rewrite the summary (no requests)")
     ap.add_argument("--concurrency", type=int, default=1,
                     help="parallel requests (hosted APIs; a local sushi serves one request at a time)")
+    ap.add_argument("--allow-unsandboxed", action="store_true", help="run the generated programs even where no sandbox "
+                    f"works (same as {ALLOW_ENV}=1): they can then read your files and use the network")
+    ap.add_argument("--check-sandbox", action="store_true", help="only report the sandbox and exit (non-zero when "
+                    "grading would refuse to run): for scripts, before they load a model")
     a = ap.parse_args(argv)
+    if a.check_sandbox:
+        print(f"sandbox: {require_sandbox(a.allow_unsandboxed)}")
+        return
+    if not a.problems:
+        ap.error("--problems is required")
     items = [json.loads(x) for x in Path(a.problems).read_text().splitlines() if x.strip()]
     if a.select:
         ids = select_subset(items, a.select, a.select_seed)
@@ -306,6 +416,7 @@ def main(argv=None):
     out.mkdir(parents=True, exist_ok=True)
     res_f = out / "results.jsonl"
     if a.regrade:  # sequential re-grade of the stored answers -> results.regraded.jsonl + summary.regraded.json
+        require_sandbox(a.allow_unsandboxed)
         by_id = {it["question_id"]: it for it in items}
         old = [json.loads(x) for x in res_f.read_text().splitlines() if x.strip()]
         new = []
@@ -328,9 +439,11 @@ def main(argv=None):
             if res_f.exists() else set())
     pending = [it for it in items if it["question_id"] not in done]
     if pending:
+        sandbox = require_sandbox(a.allow_unsandboxed)  # before the first request: they cost hours
         model = a.model or model_id(a.server)
         (out / f"config.{time.strftime('%Y%m%d-%H%M%S')}.json").write_text(
-            json.dumps({**vars(a), "model": model, "n_items": len(items), "n_pending": len(pending)}, indent=1) + "\n")
+            json.dumps({**vars(a), "model": model, "n_items": len(items), "n_pending": len(pending),
+                        "sandbox": sandbox}, indent=1) + "\n")
     import threading
     from concurrent.futures import ThreadPoolExecutor
     lock, grade_lock = threading.Lock(), threading.Lock()
