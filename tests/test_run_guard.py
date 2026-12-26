@@ -4,6 +4,7 @@ pattern ('[P]ython.*r0_train.py --round0') does not match a --capacity trainer a
 for every c1 arm on 2026-11-01). Local processes (GUARD_EXEC=env), 1 s sampling; no GPU."""
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -207,3 +208,25 @@ def test_a_stranger_with_the_wrappers_pid_is_left_alone(tmp_path, steps):
     finally:
         stranger.kill()
         stranger.wait()
+
+
+# the 2nd sample's ps waits until the trainer has ended: it was there a moment before
+SLOW_PS = r'''#!/bin/bash
+case "$*" in *rss=*)
+  if [ -e "$0.sampled" ]; then while kill -0 "$4" 2>/dev/null; do sleep 0.1; done; fi
+  touch "$0.sampled" ;;
+esac
+exec "$REAL_PS" "$@"
+'''
+
+
+def test_a_trainer_that_ends_during_a_sample_has_exited(tmp_path):
+    run, w = _start(tmp_path, 5, 0)
+    ps = tmp_path / "bin" / "ps"
+    ps.parent.mkdir()
+    ps.write_text(SLOW_PS)
+    ps.chmod(0o755)
+    g = _guard(tmp_path, run, w.pid, {"step_time_limit_s": 60}, REAL_PS=shutil.which("ps"),
+               PATH=f"{ps.parent}:{os.environ['PATH']}")
+    w.wait(timeout=30)
+    assert (run / "FINISHED").exists() and g.returncode == 0 and "trainer exited samples=1" in g.stdout, g.stdout

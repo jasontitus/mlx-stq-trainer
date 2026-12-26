@@ -100,6 +100,7 @@ while :; do
   out="$($EXEC /bin/bash -s <<EOF 2>/dev/null
 if ! kill -0 $TP 2>/dev/null; then echo GONE; exit 0; fi
 rss=\$(ps -o rss= -p $TP | awk '{print int(\$1/1024)}')
+[ -n "\$rss" ] || kill -0 $TP 2>/dev/null || { echo GONE; exit 0; }  # it ended just now
 sw=\$(sysctl -n vm.swapusage 2>/dev/null | awk '{gsub("M","",\$6); print int(\$6)}')
 pl=\$(sysctl -n kern.memorystatus_vm_pressure_level 2>/dev/null || echo 0)
 fr=\$(df -g "$RUNDIR" 2>/dev/null | tail -1 | awk '{print \$4}')
