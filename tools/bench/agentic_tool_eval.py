@@ -2262,11 +2262,10 @@ def run_one_task(task: dict[str, Any], server: str, model: str, max_turns: int, 
             turns = turn
             try:
                 resp = _chat_request(server, model, messages, max_tokens=max_tokens, timeout_s=timeout_s)
-            except Exception as e:  # noqa: BLE001
+                msg = resp["choices"][0]["message"]
+            except Exception as e:  # noqa: BLE001 - the server failed, not the model: the task is not scored
                 err_msg = f"{type(e).__name__}: {e}"
                 break
-            choice = resp["choices"][0]
-            msg = choice["message"]
             content = msg.get("content") or ""
             comp_tokens += int((resp.get("usage") or {}).get("completion_tokens") or 0)
             # Echo only role + content (strip prior-turn reasoning_content, matching DeepSeek multi-turn protocol)
@@ -2284,6 +2283,11 @@ def run_one_task(task: dict[str, Any], server: str, model: str, max_turns: int, 
                 finished_cleanly = True
                 break
             messages.append({"role": "user", "content": f"Tool `{call.get('tool')}` output:\n{obs}"})
+        if err_msg is not None:  # a half-done workspace says nothing about the model
+            return {"task_id": task["task_id"], "passed": None, "public_passed": None, "hidden_passed": None,
+                    "finished_cleanly": False, "turns": turns, "valid_tool_calls": valid_calls,
+                    "completion_tokens": comp_tokens, "wall_s": round(time.perf_counter() - t0, 2), "error": err_msg,
+                    "hidden_log": ""}
         pub_ok, _ = _run_pytest_quiet(root, "test_public.py")
         hid_ok, hid_log = _grade_hidden(root, task["hidden_test"])
         passed = bool(pub_ok and hid_ok)
@@ -2298,7 +2302,7 @@ def run_one_task(task: dict[str, Any], server: str, model: str, max_turns: int, 
             "valid_tool_calls": valid_calls,
             "completion_tokens": comp_tokens,
             "wall_s": round(wall_s, 2),
-            "error": err_msg,
+            "error": None,
             "hidden_log": "" if hid_ok else hid_log[:500],
         }
 
@@ -2341,16 +2345,22 @@ def main() -> None:
                 f.write(json.dumps(r) + "\n")
             print(
                 f"[agentic16:{args.arm}] {r['task_id']:28s} pass={r['passed']} (pub={r['public_passed']}, hid={r['hidden_passed']}) "
-                f"turns={r['turns']} tok={r['completion_tokens']} wall={r['wall_s']:.1f}s",
+                f"turns={r['turns']} tok={r['completion_tokens']} wall={r['wall_s']:.1f}s"
+                + (f" NOT SCORED, request failed: {r['error'][:200]}" if r["error"] else ""),
                 flush=True,
             )
     batch_wall_s = time.perf_counter() - t_batch
     results.sort(key=lambda x: x["task_id"])
+    if all(r["error"] for r in results):  # nothing to report: leave an earlier run's files alone
+        sys.exit(f"no task was scored: every one ended in a request error (see {partial})")
     with (out_dir / "results.jsonl").open("w") as f:
         for r in results:
             f.write(json.dumps(r) + "\n")
     partial.unlink()
 
+    all_tok = sum(r["completion_tokens"] for r in results)
+    failed = [r["task_id"] for r in results if r["error"]]
+    results = [r for r in results if not r["error"]]
     n = len(results)
     p = sum(bool(r["passed"]) for r in results)
     toks = [r["completion_tokens"] for r in results]
@@ -2364,6 +2374,7 @@ def main() -> None:
         "sandbox": sandbox,
         "benchmark": "agentic16_multistep_repo_debug",
         "n": n,
+        "errors": len(failed),
         "pass": p,
         "pass_at_1": round(p / n, 4),
         "pass_pct": round(100.0 * p / n, 1),
@@ -2375,11 +2386,14 @@ def main() -> None:
         "mean_tokens": round(sum_tok / n, 1),
         "median_tokens": round(statistics.median(toks), 1),
         "batch_wall_s": round(batch_wall_s, 1),
-        "effective_batch_tok_per_s": round(sum_tok / max(0.1, batch_wall_s), 1),
+        "effective_batch_tok_per_s": round(all_tok / max(0.1, batch_wall_s), 1),
         "single_turn_equiv_tok_per_s": round(sum_tok / max(0.1, sum_wall), 1),
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(f"[agentic16:{args.arm}] SUMMARY: {json.dumps(summary)}", flush=True)
+    if failed:  # pass_at_1 covers only the scored tasks: the run must not look finished
+        print(json.dumps({"not_scored": failed}), file=sys.stderr)
+        sys.exit(3)
 
 
 if __name__ == "__main__":

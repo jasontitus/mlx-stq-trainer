@@ -132,3 +132,30 @@ def test_finished_tasks_survive_a_run_that_dies(tmp_path, monkeypatch):
     kept = [json.loads(x) for x in (tmp_path / "o" / "results.partial.jsonl").read_text().splitlines()]
     assert [(r["task_id"], r["passed"]) for r in kept] == [("a", True)]
     assert (tmp_path / "o" / "results.jsonl").read_text() == "an earlier run\n"
+
+
+def test_request_failures_are_not_scored_and_the_run_does_not_look_finished(tmp_path, monkeypatch):
+    def chat(t, n):
+        if t == "down" and n == 2:  # after an edit: the half-patched workspace must not count
+            raise OSError("HTTP Error 502")
+        if t == "odd":
+            return {"error": "overloaded"}
+        return _edit("OK = True") if n == 1 else _call(tool="finish")
+    with pytest.raises(SystemExit) as ex:
+        _run_main(tmp_path, monkeypatch, [dict(TASK, task_id=t) for t in ("down", "good", "odd")], chat)
+    assert ex.value.code == 3
+    rows, summary = _results(tmp_path)
+    assert rows["down"]["passed"] is None and "502" in rows["down"]["error"] and rows["odd"]["error"]
+    assert (summary["n"], summary["errors"], summary["pass"], summary["pass_at_1"]) == (1, 2, 1, 1.0)
+
+
+def test_a_server_that_is_down_gives_no_score(tmp_path, monkeypatch):
+    (tmp_path / "o").mkdir()
+    (tmp_path / "o" / "summary.json").write_text("an earlier run")
+
+    def chat(t, n):
+        raise OSError("connection refused")
+    with pytest.raises(SystemExit, match="no task was scored"):
+        _run_main(tmp_path, monkeypatch, [TASK], chat)
+    assert (tmp_path / "o" / "summary.json").read_text() == "an earlier run"
+    assert "connection refused" in (tmp_path / "o" / "results.partial.jsonl").read_text()
