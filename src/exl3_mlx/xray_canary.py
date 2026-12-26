@@ -450,6 +450,12 @@ def verify_c_shared_row_kernel_canaries(
         )
 
 
+def _metal_device_input(a: np.ndarray) -> np.ndarray:
+    """`a`, zero-padded to 8 elements if it has fewer: mx.fast.metal_kernel declares smaller inputs as `constant`, and a
+    body that takes a `device const` pointer to them does not compile."""
+    return a if a.size >= 8 else np.pad(a.reshape(-1), (0, 8 - a.size))
+
+
 def verify_metal_row_kernel_canaries(
     metal_body: str,
     reference_fn: Callable[[tuple[np.ndarray, ...]], np.ndarray],
@@ -517,8 +523,8 @@ def verify_metal_row_kernel_canaries(
         m_rows, n_cols = x_np.shape
         n_out = m_rows * n_cols
         with mx.stream(mx.gpu):
-            x_mx = mx.array(x_np)
-            w_mx = mx.array(w_np)
+            x_mx = mx.array(_metal_device_input(x_np))
+            w_mx = mx.array(_metal_device_input(w_np))
             dims_mx = mx.array([m_rows, n_cols], dtype=mx.uint32)
             mx.eval(x_mx, w_mx, dims_mx)
             (out_raw,) = cand_kern(
@@ -532,8 +538,8 @@ def verify_metal_row_kernel_canaries(
             mx.eval(out_raw, x_mx, w_mx)
             raw_np = np.array(out_raw, dtype=np.float32)
             # Propagate any GPU in-place mutation of x_mx / w_mx back to `inputs` so immutability check catches it
-            x_after = np.array(x_mx, dtype=np.float32)
-            w_after = np.array(w_mx, dtype=np.float32)
+            x_after = np.array(x_mx, dtype=np.float32).reshape(-1)[: x_np.size].reshape(x_np.shape)
+            w_after = np.array(w_mx, dtype=np.float32).reshape(-1)[: w_np.size].reshape(w_np.shape)
         if not _bitwise_equal(x_after, x_np):
             x_np[...] = x_after
         if not _bitwise_equal(w_after, w_np):

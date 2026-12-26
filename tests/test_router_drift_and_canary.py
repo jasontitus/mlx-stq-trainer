@@ -571,3 +571,38 @@ def test_mlx_metal_gpu_canary_convicts_unaligned_row_float4_cast_and_oob():
     """
     rep_ok = XC.verify_metal_row_kernel_canaries(honest_msl, _rmsnorm_ref, kernel_name="rmsnorm_honest_vec4")
     assert rep_ok["passed"] is True, rep_ok
+
+
+@pytest.mark.parametrize("mutates", [False, True])
+def test_metal_canary_gives_the_kernel_device_buffers_at_every_shape(monkeypatch, mutates):
+    """MLX declares kernel inputs of fewer than 8 elements `constant`, so a right kernel that takes `device const float4*`
+    did not compile at 1x1. No Metal needed: a stand-in for metal_kernel refuses such inputs and computes the row norm."""
+    from contextlib import nullcontext
+
+    mx = _load_mlx_or_skip()
+    sizes = []
+
+    def metal_kernel(**_):
+        def run(inputs, output_shapes, init_value, **_):
+            x, w, dims = (np.array(a) for a in inputs)
+            if min(x.size, w.size) < 8:
+                raise RuntimeError("cannot convert 'const constant float *' to 'const device float4 *'")
+            m, n = (int(d) for d in dims)
+            sizes.append(m * n)
+            out = np.full(output_shapes[0], init_value, dtype=np.float32)
+            pad = (out.size - m * n) // 2
+            rows = x.reshape(-1)[: m * n].reshape(m, n)
+            out[pad:pad + m * n] = _rmsnorm_ref((rows, w.reshape(-1)[:n])).reshape(-1)
+            if mutates:
+                inputs[0][..., 0] = 7.0
+            return (mx.array(out),)
+        return run
+
+    monkeypatch.setattr(mx.metal, "is_available", lambda: True)
+    monkeypatch.setattr(mx, "stream", lambda _: nullcontext())
+    monkeypatch.setattr(mx.fast, "metal_kernel", metal_kernel)
+    rep = XC.verify_metal_row_kernel_canaries("", _rmsnorm_ref)
+    assert min(sizes) == 1
+    assert rep["passed"] is not mutates, rep["failures"]
+    if mutates:
+        assert rep["canaries_passed"] == 0
