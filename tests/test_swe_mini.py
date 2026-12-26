@@ -118,9 +118,13 @@ def test_an_error_sent_with_status_200_is_a_request_failure(monkeypatch):
     replies[:] = [bad, {"choices": []}]
     with pytest.raises(S.ServerDown, match="without an answer"):
         post({"messages": []})
-    replies[:] = [{"error": {"message": "This model's maximum context length is 65536 tokens"}}]
-    with pytest.raises(S.ContextOverflow):
-        post({"messages": []})
+    for slow in ("The upstream provider took too long to respond", "Request is taking too long"):
+        replies[:] = [{"error": {"message": slow}}, good]  # a timeout, not a prompt that does not fit
+        assert post({"messages": []}) == good
+    for full in ("This model's maximum context length is 65536 tokens", "Prompt is too long", "input too long"):
+        replies[:] = [{"error": {"message": full}}]
+        with pytest.raises(S.ContextOverflow):
+            post({"messages": []})
     srv.shutdown()
     srv.server_close()
 

@@ -475,7 +475,9 @@ class ContextOverflow(RuntimeError):
     """The server refused the prompt as longer than its context: the instance ends there (recorded)."""
 
 
-TOO_LONG_RE = re.compile(r"context length|maximum context|context_length|exceeds the \d+-token context|too long", re.I)
+# not "the upstream took too long to respond": that is a request to repeat
+TOO_LONG_RE = re.compile(r"context length|maximum context|context_length|exceeds the \d+-token context|"
+                         r"(?<!took )(?<!takes )(?<!taking )(?<!waited )(?<!running )too long", re.I)
 
 
 def api_messages(messages: list[dict]) -> list[dict]:
