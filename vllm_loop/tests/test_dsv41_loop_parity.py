@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -9,6 +10,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+from safetensors.torch import save_file as save_safetensors
 from torch import nn
 
 # Make both `dsv41_loop` and reference `exl3_mlx.loop` importable
@@ -470,6 +472,30 @@ def test_sushi_export_loader_matches_trainer_ckpt_bitwise():
             assert p1 is not None and p2 is not None, f"coda layer {lid} site {site} missing!"
             assert torch.equal(p1[0], p2[0])
             assert torch.equal(p1[1], p2[1])
+
+
+@pytest.mark.parametrize("missing", ["core", "coda"])
+def test_an_incomplete_copy_of_an_export_is_refused(tmp_path: Path, missing: str):
+    hc, D, r = 4, 32, 8
+    entry = {"gs": (hc, D), "gm": (hc, D), "a": (2 * D, r), "b": (r, D)}
+    save_safetensors({f"entry.p1.{k}": torch.ones(s) for k, s in entry.items()}, str(tmp_path / "entry.safetensors"))
+    layers = {"core": 28, "coda": 36}
+    for part, lid in layers.items():
+        (tmp_path / part).mkdir()
+        lora = {f"blocks.{lid}.attn.linears.wq_a.lora_{x}": torch.ones(s) for x, s in (("a", (D, 2)), ("b", (2, 6)))}
+        save_safetensors(lora, str(tmp_path / part / "adapter.safetensors"))
+        (tmp_path / part / "adapter_config.json").write_text(json.dumps({"adapter_layers": [lid], "targets": ["wq_a"]}))
+    meta = {"core": [28, 36], "passes": 2, "hidden": D, "hc_mult": hc, "entry_rank": r, "lora_rank": 2, "lora_scale": 2.0,
+            "adapters": {part: {"layers": [lid]} for part, lid in layers.items()}}
+    (tmp_path / "loop.json").write_text(json.dumps(meta))
+    bundle = load_loop_bundle(tmp_path)
+    assert list(bundle.core_lora) == [28] and list(bundle.coda_lora) == [36]
+    (tmp_path / missing / "adapter_config.json").unlink()
+    with pytest.raises(FileNotFoundError, match=f"lists a {missing} adapter"):
+        load_loop_bundle(tmp_path)
+    del meta["adapters"][missing]  # an export without this part
+    (tmp_path / "loop.json").write_text(json.dumps(meta))
+    assert getattr(load_loop_bundle(tmp_path), f"{missing}_lora") == {}
 
 
 def test_anchor_only_entry_ignores_loop_state():
