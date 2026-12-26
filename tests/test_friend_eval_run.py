@@ -26,9 +26,10 @@ a = dict(zip(sys.argv[1::2], sys.argv[2::2]))
 print("grade", a["--arm"], file=open(os.environ["CALLS"], "a"))
 time.sleep(float(os.environ.get("GRADE_S", "0")))
 '''
-HUB = '''import os, pathlib
+HUB = '''import os, pathlib, time
 def snapshot_download(repo_id, local_dir, max_workers):
     print("hf", repo_id, local_dir, file=open(os.environ["CALLS"], "a"))
+    time.sleep(float(os.environ.get("GET_S", "0")))
     for f in os.environ.get("GETS", "").split():
         (pathlib.Path(local_dir) / f).write_text("x")
 '''
@@ -75,11 +76,11 @@ class Machine:
             raise
         return p.returncode, out
 
-    def signal_while_grading(self, sig, group, graders, *args, **env):
-        """Send sig once so many graders run -> (exit status, output, seconds until the script ended)."""
+    def signal_while_grading(self, sig, group, graders, *args, step="grade", **env):
+        """Send sig once so many graders (or another step) run -> (exit status, output, seconds until the script ended)."""
         p = self.start(*args, GRADE_S="40", **env)
         for _ in range(300):
-            if len(self.calls("grade")) == graders:
+            if len(self.calls(step)) == graders:
                 break
             time.sleep(0.1)
         time.sleep(0.3)
@@ -204,6 +205,16 @@ def test_a_signal_ends_a_vllm_run(cuda, tmp_path, sig, group, want):
     assert rc == want and s < 15 and len(cuda.calls("server")) == len(cuda.calls("stopped")) == 1, out
 
 
+@pytest.mark.parametrize("which", ["mac", "cuda"])
+@pytest.mark.parametrize("sig,group,want", SIGNALS)
+def test_a_signal_ends_a_download(request, tmp_path, which, sig, group, want):
+    """309 GiB or 476 GB: hours in which a TERM to the script alone did nothing."""
+    m = request.getfixturevalue(which)
+    rc, out, s = m.signal_while_grading(sig, group, 1, "2", step="hf", GET_S="25", STQ_PACK_DIR=tmp_path / "ssd")
+    assert rc == want and s < 10 and m.calls("server") == [], out
+    assert f"python - {'beamster' if which == 'mac' else 'deepseek-ai'}" not in out, out  # the download
+
+
 # vLLM on a Ray cluster: like Ray's driver, folds lines that differ only in numbers unless RAY_DEDUP_LOGS=0
 RAY_LOG = """if [ "${RAY_DEDUP_LOGS:-1}" = 0 ]; then for i in ${RANKS:-0 1 2 3}; do echo "(RayWorkerWrapper pid=7$i) dsv41_loop: bound weights on tp_rank=$i device=cuda:0"; done
 else echo "(RayWorkerWrapper pid=70) dsv41_loop: bound weights on tp_rank=0 device=cuda:0"
@@ -271,6 +282,7 @@ h=$1; shift; echo "ssh $h" >> "$CALLS"; [ "$h" != off ] || exit 255
 exec /bin/bash -c "${{*//{str(model).replace('/', chr(92) + '/')}/{str(tmp_path).replace('/', chr(92) + '/')}\\/$h\\/model}}" """)
     cuda.stub("rsync", f"""for a in "$@"; do prev=$src; src=$last; last=$a; done; src=$prev
 h="${{last%%:*}}"; echo "rsync $h" >> "$CALLS"; [ -z "${{RSYNC_FAILS:-}}" ] || exit 12
+[ -z "${{COPY_S:-}}" ] || exec sleep "$COPY_S"
 for f in {model}/*; do cp -L "$f" "{tmp_path}/$h/model/"; done""")
     for h in ("w1", "w2"):
         (tmp_path / h).mkdir()
@@ -289,6 +301,12 @@ def test_the_model_is_copied_to_the_ray_workers_that_lack_it(workers, tmp_path):
     (half / "model-layer-00.safetensors").unlink()
     rc, out = workers.run("2", "--cd", "off", MODEL_SYNC_NODES="w1 w2", RSYNC_FAILS="1")
     assert rc == 4 and "could not copy the model to Ray worker w2" in out and len(workers.calls("server")) == 1, out
+
+
+def test_a_signal_ends_the_copy_to_a_worker(workers, tmp_path):
+    _pack(tmp_path / "model")
+    rc, out, s = workers.signal_while_grading(signal.SIGTERM, False, 1, "2", step="rsync", COPY_S="25", MODEL_SYNC_NODES="w1")
+    assert rc == 143 and s < 10 and workers.calls("server") == [] and "FATAL" not in out, out
 
 
 @pytest.mark.parametrize("args,nodes", [((), "10.0.0.2 10.0.0.3"), (("--shared-fs",), "")])

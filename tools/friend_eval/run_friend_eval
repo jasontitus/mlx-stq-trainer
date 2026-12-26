@@ -41,15 +41,16 @@ arm_traps() {
 }
 arm_traps
 
-# Run the grader so that a signal is handled at once: the shell delays its traps until a foreground command ends
-grade() {
-  "$PY" "$LCB_EVAL" "$@" &
+# Run a long step so that a signal is handled at once: the shell delays its traps until a foreground command ends
+waited() {
+  "$@" <&0 &  # <&0: else a background command reads /dev/null, not the program given to waited
   local pid=$! rc
   ACTIVE_PIDS+=("$pid")
   wait "$pid"; rc=$?
   drop_pid "$pid"
   return "$rc"
 }
+grade() { waited "$PY" "$LCB_EVAL" "$@" < /dev/null; }
 drop_pid() {  # it has ended: never signal its number again
   local p keep=()
   for p in "${ACTIVE_PIDS[@]:-}"; do [ -z "$p" ] || [ "$p" = "$1" ] || keep+=("$p"); done
@@ -657,7 +658,7 @@ elif [ "$BACKEND" = "sushi" ]; then
     log "Downloading public STQ pack ($STQ_REPO -> $STQ_PACK)..."
     mkdir -p "$STQ_PACK"
     echo "$STQ_REPO" > "$STQ_PACK/.stq-repo"
-    "$PY" - "$STQ_REPO" "$STQ_PACK" <<'PY' || exit 3
+    waited "$PY" - "$STQ_REPO" "$STQ_PACK" <<'PY' || exit 3
 import sys
 from huggingface_hub import snapshot_download
 snapshot_download(repo_id=sys.argv[1], local_dir=sys.argv[2], max_workers=8)
@@ -840,7 +841,7 @@ else
     fi
     log "Downloading Full-Precision $FP_REPO -> $MODEL_DIR..."
     mkdir -p "$MODEL_DIR"
-    "$PY" - "$FP_REPO" "$MODEL_DIR" <<'PY' || exit 4
+    waited "$PY" - "$FP_REPO" "$MODEL_DIR" <<'PY' || exit 4
 import sys
 from huggingface_hub import snapshot_download
 snapshot_download(repo_id=sys.argv[1], local_dir=sys.argv[2], max_workers=12)
@@ -863,7 +864,7 @@ PY
     else
       log "Copying $MODEL_DIR to Ray worker $w (~476 GB; --shared-fs skips this)..."
       if ! ssh -o BatchMode=yes "$w" "mkdir -p '$MODEL_DIR'" \
-        || ! rsync -rLtW --partial-dir=.rsync-partial --exclude .cache --info=progress2 "$MODEL_DIR/" "$w:$MODEL_DIR/"; then
+        || ! waited rsync -rLtW --partial-dir=.rsync-partial --exclude .cache --info=progress2 "$MODEL_DIR/" "$w:$MODEL_DIR/" < /dev/null; then
         echo "FATAL: could not copy the model to Ray worker $w. Every node needs it at $MODEL_DIR (500 GiB)." >&2
         exit 4
       fi
