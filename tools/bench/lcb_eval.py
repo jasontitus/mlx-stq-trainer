@@ -428,9 +428,14 @@ def chat(server, model, prompt, a):
         return json.loads(r.read())
 
 
-def model_id(server):
-    with urllib.request.urlopen(server.rstrip("/") + "/v1/models", timeout=30) as r:
+def model_id(a):
+    """The name of the served model, from the place chat() uses. A hosted API lists many: the first of them would be an
+    arbitrary model."""
+    url = a.server.rstrip("/") + ("/models" if a.api_base else "/v1/models")
+    with urllib.request.urlopen(urllib.request.Request(url, headers=_auth_headers(a)), timeout=30) as r:
         data = json.loads(r.read())["data"]
+    if a.api_base and len(data) > 1:
+        raise SystemExit(f"{url} lists {len(data)} models: name one with --model")
     return data[0]["id"]
 
 
@@ -551,7 +556,7 @@ def main(argv=None):
     pending = [it for it in items if it["question_id"] not in done]
     if pending:
         sandbox = require_sandbox(a.allow_unsandboxed)  # before the first request: they cost hours
-        model = a.model or model_id(a.server)
+        model = a.model or model_id(a)
         check_resume(out, dict(vars(a), model=model), have)
         (out / f"config.{time.strftime('%Y%m%d-%H%M%S')}.json").write_text(
             json.dumps({**vars(a), "model": model, "n_items": len(items), "n_pending": len(pending),

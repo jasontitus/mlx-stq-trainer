@@ -288,6 +288,62 @@ def test_end_to_end_against_a_fake_server(tmp_path):
     assert len((out / "results.jsonl").read_text().splitlines()) == 2
 
 
+def _hosted(tmp_path, monkeypatch, models, replies):
+    """Run one problem against an API whose base ends in /v1 and which wants a key -> (exit status, results, requests)."""
+    asked = []
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, body, code=200):
+            asked.append(f"{self.command} {self.path}")
+            if self.headers["Authorization"] != "Bearer key1":
+                code, body = 401, {"error": "no key"}
+            self.send_response(code)
+            self.end_headers()
+            self.wfile.write(json.dumps(body).encode())
+
+        def do_GET(self):
+            self._send({"data": [{"id": m} for m in models]}, 200 if self.path == "/api/v1/models" else 404)
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self._send(replies.pop(0) if len(replies) > 1 else replies[0])
+
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    monkeypatch.setattr(E.time, "sleep", lambda s: None)
+    (tmp_path / "p.jsonl").write_text(json.dumps(_stdin_item("a")) + "\n")
+    (tmp_path / "key").write_text("key1\n")
+    status = 0
+    try:
+        E.main(["--problems", str(tmp_path / "p.jsonl"), "--server", f"http://127.0.0.1:{srv.server_port}/api/v1",
+                "--api-base", "--api-key-file", str(tmp_path / "key"), "--retries", "2", "--out", str(tmp_path / "o")])
+    except SystemExit as e:
+        status = e.code
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    f = tmp_path / "o" / "results.jsonl"
+    return status, [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else [], asked
+
+
+GOOD_REPLY = {"choices": [{"finish_reason": "stop", "message": {"content": f"```python\n{ADD}\n```"}}]}
+
+
+def test_the_model_of_a_hosted_api_is_looked_up_with_its_base_and_key(tmp_path, monkeypatch):
+    status, rows, asked = _hosted(tmp_path, monkeypatch, ["m1"], [GOOD_REPLY])
+    assert status == 0 and rows[0]["passed"] and asked == ["GET /api/v1/models", "POST /api/v1/chat/completions"]
+    config, = (tmp_path / "o").glob("config.*.json")
+    assert json.loads(config.read_text())["model"] == "m1"
+
+
+def test_one_of_many_hosted_models_is_not_picked_by_chance(tmp_path, monkeypatch):
+    status, rows, asked = _hosted(tmp_path, monkeypatch, ["m1", "m2"], [GOOD_REPLY])
+    assert "--model" in status and rows == [] and asked == ["GET /api/v1/models"]
+
+
 def test_ids_file_order_is_the_run_order(tmp_path, monkeypatch):
     probs = tmp_path / "p.jsonl"
     probs.write_text("".join(json.dumps(_stdin_item(q)) + "\n" for q in ("a", "b", "c")))
