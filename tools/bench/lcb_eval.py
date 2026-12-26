@@ -147,13 +147,16 @@ def require_sandbox(allow_unsandboxed=False):
 
 
 def run_untrusted(argv, *, read=(), work=None, **kw):
-    """subprocess.run for generated code: sandboxed (see _sandbox_argv), and never with our environment."""
+    """subprocess.run for generated code: sandboxed (see _sandbox_argv), never with our environment or terminal."""
     kind = sandbox_kind()
     if kind is None and os.environ.get(ALLOW_ENV) != "1":
         require_sandbox()  # raises
     if work is not None:
         kw["cwd"] = str(work)
-    return subprocess.run(_sandbox_argv(kind, argv, read, work), env=_clean_env(), **kw)
+    if "input" not in kw:
+        kw.setdefault("stdin", subprocess.DEVNULL)
+    # its own session: from the operator's terminal a program could type into the shell (TIOCSTI), past any sandbox
+    return subprocess.run(_sandbox_argv(kind, argv, read, work), env=_clean_env(), start_new_session=True, **kw)
 
 
 class _NoGlobals(pickle.Unpickler):

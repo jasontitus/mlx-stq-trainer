@@ -101,6 +101,28 @@ def test_model_code_does_not_inherit_the_environment(monkeypatch):
     assert p.returncode == 0 and "HF_TOKEN" not in p.stdout
 
 
+@pytest.mark.parametrize("kind", ["none", "as here"])  # none: what sandbox-exec, which adds no session of its own, gets
+def test_model_code_is_cut_off_from_the_terminal(kind, monkeypatch):
+    """With a terminal at hand a program can type into it (TIOCSTI): the shell then runs that, outside the sandbox."""
+    if kind == "none":
+        monkeypatch.setattr(E, "sandbox_kind", lambda *a: None)
+    r, w = os.pipe()
+    os.write(w, b"typed by the operator\n")
+    keep = os.dup(0)
+    os.dup2(r, 0)
+    try:
+        code = "import os, sys\nprint(os.getsid(0), repr(sys.stdin.read()))"
+        p = E.run_untrusted([sys.executable, "-c", code], capture_output=True, text=True, timeout=10)
+    finally:
+        os.dup2(keep, 0)
+        for fd in (keep, r, w):
+            os.close(fd)
+    sid, stdin = p.stdout.split(maxsplit=1)
+    assert int(sid) != os.getsid(0) and stdin.strip() == "''"
+    p = E.run_untrusted([sys.executable, "-c", "print(input())"], input="x\n", capture_output=True, text=True, timeout=10)
+    assert p.stdout == "x\n"
+
+
 def test_no_sandbox_refuses_instead_of_grading(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv(E.ALLOW_ENV)
     monkeypatch.setattr(E, "sandbox_kind", lambda: None)
