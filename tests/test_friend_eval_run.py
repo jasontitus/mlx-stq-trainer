@@ -303,6 +303,15 @@ def test_the_model_is_copied_to_the_ray_workers_that_lack_it(workers, tmp_path):
     assert rc == 4 and "could not copy the model to Ray worker w2" in out and len(workers.calls("server")) == 1, out
 
 
+def test_the_model_is_not_copied_to_a_worker_without_room(workers, tmp_path):
+    _pack(tmp_path / "model")
+    rc, out = workers.run("2", "--cd", "off", MODEL_SYNC_NODES="w1", FREE_GIB="499")
+    assert rc == 4 and "w1" in out and "499 GiB free" in out and workers.calls("rsync") == workers.calls("server") == [], out
+    assert not (tmp_path / "w1" / "model").exists()
+    rc, out = workers.run("2", "--cd", "off", MODEL_SYNC_NODES="w1", FREE_GIB="499", SKIP_DISK_CHECK="1")
+    assert rc == 0 and workers.calls("rsync") == ["rsync w1"], out
+
+
 def test_a_signal_ends_the_copy_to_a_worker(workers, tmp_path):
     _pack(tmp_path / "model")
     rc, out, s = workers.signal_while_grading(signal.SIGTERM, False, 1, "2", step="rsync", COPY_S="25", MODEL_SYNC_NODES="w1")
