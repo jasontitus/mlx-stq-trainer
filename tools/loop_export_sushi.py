@@ -49,15 +49,16 @@ def loop_dir_of(path):
 
 
 def _lora_round(loop_dir, cfg):
-    """The LoRA rounding the run trained with: loop_config training.cfg / the ckpt's state.json, else the default."""
+    """The LoRA rounding the run trained with: loop_config training.cfg / the ckpt's state.json, else the default.
+    An empty value is a run without --lora-round (loop_sft_train's default): it trained with the default rounding."""
     tr = cfg.get("training") or {}
     for src in (tr, tr.get("cfg") or {}):
-        if "lora_round" in src:
+        if src.get("lora_round"):
             return str(src["lora_round"])
     st = loop_dir.parent / "state.json"
     if st.is_file():
         s = json.loads(st.read_text())
-        if "lora_round" in s:
+        if s.get("lora_round"):
             return str(s["lora_round"])
     return "trainer"
 

@@ -8,6 +8,7 @@ trainer's entry / LoRA arithmetic sushi's Zig tests compare against).
 3. The V0 dump is the trainer's code: entry_apply / lora_apply on its inputs reproduce every stored output, the two
    LoRA roundings differ somewhere (so the dump can tell them apart), and a zero-gate entry is the anchor.
 """
+import dataclasses
 import json
 import sys
 from pathlib import Path
@@ -19,6 +20,7 @@ import pytest
 from exl3_mlx import block
 from exl3_mlx import loop as LP
 from exl3_mlx import stqtrain as T
+from exl3_mlx.loop_sft import SFTConfig
 from test_loop import _model
 from test_loop_stem import _open
 
@@ -85,6 +87,22 @@ def test_zero_export_control_flag_and_refusals(tmp_path):
     d2, _, _ = _ckpt(tmp_path / "t", mode="separate")
     with pytest.raises(SystemExit, match="stem"):
         X.export(d2, tmp_path / "t" / "out")
+
+
+@pytest.mark.parametrize("recorded,exported", [("", "trainer"), ("trainer", "trainer"), ("sushi", "sushi")])
+def test_lora_round_of_a_run_without_the_flag_is_the_default(tmp_path, recorded, exported):
+    _, spec, loop = _ckpt(tmp_path)
+    d = tmp_path / "run" / "step-000010"
+    d.mkdir(parents=True)
+    cfg = {**dataclasses.asdict(SFTConfig()), "lora_round": recorded}  # what LoopSFT.save writes
+    assert SFTConfig().lora_round == ""
+    LP.save_loop(d / "loop", spec, loop, training={"step": 10, "cfg": cfg})
+    assert X.export(d, tmp_path / "out")["lora_round"] == exported
+    if exported == "trainer":  # and the vLLM plugin's loader takes the export
+        pytest.importorskip("torch")
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "vllm_looped_dsv41"))
+        from vllm_looped_dsv41.export import load_export
+        load_export(tmp_path / "out")
 
 
 def test_v0_dump_is_the_trainer_arithmetic():
