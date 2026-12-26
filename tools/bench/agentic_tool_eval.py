@@ -6,6 +6,10 @@ debugging tasks requiring iterative tool calls (`list_files`, `read_file`, `sear
 `finish`), up to `--max-turns` steps per task. Each task starts with broken code + public reproduction tests, and is
 graded strictly by an isolated hidden holdout test suite that is never written into the agent's workspace.
 
+Running the tests runs the code the model wrote. It runs in the sandbox of lcb_eval.py (keep that file next to this
+one): no network, none of our environment, writes only to the task's own workspace. Without a working sandbox the tool
+refuses to start, unless --allow-unsandboxed.
+
 Records Pass@1, mean/median completion tokens, mean turns, tool-call parse validity rate, wall-clock time, and tok/s.
 Includes `--self-test` to verify all 16 tasks fail unpatched (0/16) and pass under reference gold fixes (16/16).
 """
@@ -24,6 +28,9 @@ import tempfile
 import time
 import urllib.request
 from typing import Any
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from lcb_eval import require_sandbox, run_untrusted  # noqa: E402
 
 SYSTEM_PROMPT = """You are an autonomous software engineering agent fixing bugs in a Python codebase.
 You MUST interact with the workspace exclusively by emitting a single JSON tool call inside a ```tool_call ... ``` fenced block at the end of your response.
@@ -2092,7 +2099,7 @@ TASKS: list[dict[str, Any]] = [
 
 
 def _run_pytest_quiet(cwd: pathlib.Path, target: str) -> tuple[bool, str]:
-    proc = subprocess.run(
+    proc = run_untrusted(
         [sys.executable, "-c", (
             "import importlib.util, pathlib, sys, traceback\n"
             "p = pathlib.Path(sys.argv[1])\n"
@@ -2106,7 +2113,7 @@ def _run_pytest_quiet(cwd: pathlib.Path, target: str) -> tuple[bool, str]:
             "        getattr(m, k)(); ran += 1\n"
             "print(f'OK ({ran} tests passed)')\n"
         ), str(cwd / target)],
-        cwd=str(cwd),
+        work=cwd,
         capture_output=True,
         text=True,
         timeout=15,
@@ -2116,9 +2123,9 @@ def _run_pytest_quiet(cwd: pathlib.Path, target: str) -> tuple[bool, str]:
 
 
 def _grade_hidden(cwd: pathlib.Path, hidden_code: str) -> tuple[bool, str]:
-    proc = subprocess.run(
+    proc = run_untrusted(
         [sys.executable, "-c", hidden_code],
-        cwd=str(cwd),
+        work=cwd,
         capture_output=True,
         text=True,
         timeout=15,
@@ -2150,6 +2157,8 @@ def _safe_rel(root: pathlib.Path, rel: str) -> pathlib.Path:
     p = (root / rel).resolve()
     if p != root.resolve() and root.resolve() not in p.parents:
         raise ValueError(f"path escapes workspace: {rel}")
+    if p.exists() and not p.is_file():
+        raise ValueError(f"not a regular file: {rel}")
     return p
 
 
@@ -2166,7 +2175,8 @@ def _exec_tool(root: pathlib.Path, call: dict[str, Any]) -> tuple[str, bool]:
             pat = re.compile(str(call["pattern"]))
             hits = []
             for p in sorted(root.rglob("*.py")):
-                if "__pycache__" in p.parts:
+                # tested code can leave links and pipes behind: never follow one out of the workspace, or block on it
+                if "__pycache__" in p.parts or p.is_symlink() or not p.is_file():
                     continue
                 for ln_no, ln in enumerate(p.read_text().splitlines(), 1):
                     if pat.search(ln):
@@ -2304,7 +2314,10 @@ def main() -> None:
     ap.add_argument("--concurrency", type=int, default=16)
     ap.add_argument("--request-timeout", type=float, default=1800.0)
     ap.add_argument("--out", default="")
+    ap.add_argument("--allow-unsandboxed", action="store_true", help="run the model's code even where no sandbox works: "
+                    "it can then read your files and use the network")
     args = ap.parse_args()
+    sandbox = require_sandbox(args.allow_unsandboxed)
 
     if args.self_test:
         self_test()
@@ -2343,6 +2356,7 @@ def main() -> None:
     sum_wall = sum(r["wall_s"] for r in results)
     summary = {
         "arm": args.arm,
+        "sandbox": sandbox,
         "benchmark": "agentic16_multistep_repo_debug",
         "n": n,
         "pass": p,
