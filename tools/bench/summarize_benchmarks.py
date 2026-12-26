@@ -14,7 +14,9 @@ import statistics
 from typing import Optional
 
 
-def stats_for_rows(rows: list[dict], expected: int, batch_wall_s: Optional[float] = None) -> Optional[dict]:
+def stats_for_rows(rows: list[dict], expected: int, batch_wall_s: Optional[float] = None,
+                   batch_tokens: Optional[int] = None) -> Optional[dict]:
+    """batch_tokens: those of batch_wall_s, where they are not all of the rows' (a resumed run)."""
     if not rows:
         return None
     n = len(rows)
@@ -43,7 +45,7 @@ def stats_for_rows(rows: list[dict], expected: int, batch_wall_s: Optional[float
         "mean_wall_s": round(sum_wall / n, 1),
         "median_wall_s": round(statistics.median(walls), 1),
         "req_tok_per_s": round(sum_tok / max(0.1, sum_wall), 1),
-        "batch_tok_per_s": round(sum_tok / max(0.1, batch_wall_s), 1) if batch_wall_s else None,
+        "batch_tok_per_s": round((sum_tok if batch_tokens is None else batch_tokens) / max(0.1, batch_wall_s), 1) if batch_wall_s else None,
     }
 
 
@@ -84,20 +86,24 @@ def main(argv=None) -> None:
         if f.exists():
             subsets[name] = f.read_text().split()
 
-    merged: dict[tuple[str, str, str], tuple[dict[str, dict], Optional[float]]] = {}
+    # per arm: its rows, and the (seconds, tokens) of its batches, or None once the time of one of them is not known
+    merged: dict[tuple[str, str, str], tuple[dict[str, dict], Optional[tuple[float, int]]]] = {}
     for spec in a.run:
         parts = spec.split("::", 3)
         if len(parts) != 4:
             raise SystemExit(f"Expected 'Label::HostHardware::Engine::Path', got: {spec!r}")
         label, host_hw, eng, rpath = parts
         rf = pathlib.Path(rpath)
-        bwall = None
+        rows, metrics = load_jsonl(rf), {}
         sf = rf.parent / "subsets_summary.json"
         if sf.exists():
-            bwall = (json.loads(sf.read_text()).get("_batch_metrics") or {}).get("batch_wall_s")
+            metrics = json.loads(sf.read_text()).get("_batch_metrics") or {}
+        wall, tokens = metrics.get("batch_wall_s"), metrics.get("batch_tokens")
+        if tokens is None:  # before 2026-12-26: right for an arm that ran in one go
+            tokens = sum(int(r.get("completion_tokens") or 0) for r in rows.values())
         key = (label, host_hw, eng)
-        prev_rows, prev_bwall = merged.get(key, ({}, None))
-        merged[key] = ({**prev_rows, **load_jsonl(rf)}, bwall if bwall is not None else prev_bwall)
+        prev_rows, prev = merged.get(key, ({}, (0.0, 0)))
+        merged[key] = ({**prev_rows, **rows}, (prev[0] + wall, prev[1] + tokens) if wall and prev else None)
     runs = [(k[0], k[1], k[2], v[0], v[1]) for k, v in merged.items()]
 
     board = {}
@@ -105,10 +111,10 @@ def main(argv=None) -> None:
     print("|---|---|---|---|---:|---:|---:|---:|---:|---:|")
     for sub, ids in subsets.items():
         board[sub] = {}
-        for label, host_hw, eng, rows_by_id, bwall in runs:
+        for label, host_hw, eng, rows_by_id, batch in runs:
             hit = [rows_by_id[q] for q in ids if q in rows_by_id]
             # the batch time is that of the whole run: it says nothing about a part of its problems
-            st = stats_for_rows(hit, len(ids), bwall if len(hit) == len(rows_by_id) else None)
+            st = stats_for_rows(hit, len(ids), *(batch if batch and len(hit) == len(rows_by_id) else ()))
             if not st:
                 continue
             board[sub][label] = {"host_hardware": host_hw, "engine": eng, **st}

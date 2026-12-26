@@ -242,10 +242,10 @@ PY
 }
 
 slice_subsets() {
-  local arm_dir=$1 arm_name=$2 batch_wall_s=${3:-0}
+  local arm_dir=$1 arm_name=$2 batch_wall_s=${3:-0} rows_before=${4:-0}
   local gpu_desc
   gpu_desc="$(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader | head -1 | xargs)"
-  python - "$arm_dir" "$W/bundle" "$arm_name" "$batch_wall_s" "${RUNPOD_POD_ID:-local}" "$(hostname)" "${NGPU}x ${gpu_desc} (${CG_GB}GB RAM)" "$CONCURRENCY" <<'PY'
+  python - "$arm_dir" "$W/bundle" "$arm_name" "$batch_wall_s" "${RUNPOD_POD_ID:-local}" "$(hostname)" "${NGPU}x ${gpu_desc} (${CG_GB}GB RAM)" "$CONCURRENCY" "$rows_before" <<'PY'
 import json, pathlib, statistics, sys
 arm_dir, bundle, arm_name = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
 batch_wall_s, pod_id, host_name, hw_spec, conc = float(sys.argv[4]), sys.argv[5], sys.argv[6], sys.argv[7], int(sys.argv[8])
@@ -255,6 +255,14 @@ if not rf.exists():
 rows = [json.loads(x) for x in rf.read_text().splitlines() if x.strip() and not json.loads(x).get("error")]
 by_id = {r["question_id"]: r for r in rows}
 tot_tok_all = sum(r.get("completion_tokens") or 0 for r in rows)
+# A resumed arm keeps its rows: the speed is over the runs that added rows, with the tokens and the time of just those.
+new = [r for r in map(json.loads, rf.read_text().splitlines()[int(sys.argv[9]):]) if not r.get("error")]
+sf = arm_dir / "subsets_summary.json"
+old = json.loads(sf.read_text()).get("_batch_metrics") or {} if sf.exists() else {}
+if old.get("batch_tokens") is None:  # nothing yet, or from before 2026-12-26: a time without its tokens
+    old = {"batch_tokens": 0, "batch_wall_s": 0}
+batch_tokens = old["batch_tokens"] + sum(r.get("completion_tokens") or 0 for r in new)
+batch_wall_s = old["batch_wall_s"] + (batch_wall_s if new else 0)
 out = {
     "_batch_metrics": {
         "host": f"RunPod:{pod_id} ({host_name})",
@@ -264,8 +272,9 @@ out = {
         "n_total": len(rows),
         "batch_wall_s": round(batch_wall_s, 1),
         "batch_wall_min": round(batch_wall_s / 60.0, 2),
+        "batch_tokens": batch_tokens,
         "total_completion_tokens": tot_tok_all,
-        "effective_batch_tok_per_s": round(tot_tok_all / max(0.1, batch_wall_s), 1) if batch_wall_s > 0 else None,
+        "effective_batch_tok_per_s": round(batch_tokens / batch_wall_s, 1) if batch_wall_s > 0 else None,
     }
 }
 for sub, fn in [("all33", "lcb_all33.txt"), ("smoke4", "lcb_smoke4.txt"), ("lcb_v6_20", "lcb_v6_20.txt"), ("R13", "lcb_hard_R13.txt")]:
@@ -295,7 +304,7 @@ for sub, fn in [("all33", "lcb_all33.txt"), ("smoke4", "lcb_smoke4.txt"), ("lcb_
         "median_req_wall_s": round(statistics.median(walls), 1), "max_req_wall_s": round(max(walls), 1),
         "single_seq_tok_per_s": round(sum_tok / max(0.1, sum_wall), 1),
     }
-(arm_dir / "subsets_summary.json").write_text(json.dumps(out, indent=2) + "\n")
+sf.write_text(json.dumps(out, indent=2) + "\n")
 PY
 }
 
@@ -309,14 +318,16 @@ run_arm() {
   [ "$left_m" -ge "$min_left" ] || { log "Skipping $arm_tag (${left_m}m < ${min_left}m)"; return 0; }
   start_server "$arm_tag" "$depth" 0 "$omega" "$ref" "$ckdir"
   run_live_math_probe "$R/${arm_tag}_probe.json"
-  local t0=$(date +%s)
+  local had=0 t0
+  [ ! -f "$R/$arm_tag/results.jsonl" ] || had=$(wc -l < "$R/$arm_tag/results.jsonl")
+  t0=$(date +%s)
   python "$W/bundle/lcb_eval.py" --server http://127.0.0.1:8000 --problems "$PROBLEMS" \
     --ids "$ALL_IDS" --arm "$arm_tag" --effort high --max-tokens 32768 --concurrency "$CONCURRENCY" --retries 2 \
     --out "$R/$arm_tag" &
   GRADE_PID=$!  # in the background: the shell delays its traps until a foreground command ends
   wait "$GRADE_PID"
   GRADE_PID=
-  slice_subsets "$R/$arm_tag" "$arm_tag" "$(( $(date +%s) - t0 ))"
+  slice_subsets "$R/$arm_tag" "$arm_tag" "$(( $(date +%s) - t0 ))" "$had"
 }
 
 run_arm "${CK_LABEL}_loop2"    2 0.0 prev "$CK" 20
