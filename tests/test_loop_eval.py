@@ -139,6 +139,32 @@ def test_main_fast_runs_and_xray_results_are_cached_apart(tmp_path, monkeypatch)
         LE.block.set_fast()
 
 
+def test_results_of_another_base_model_are_not_reused(tmp_path, monkeypatch):
+    entry = tmp_path / "e" / "x"
+    entry.mkdir(parents=True)
+    (entry / "entry.json").write_text(json.dumps({"key": {"tokens_hex": LE.T.tokens_hex([1, 2])}}))
+    (tmp_path / "items.jsonl").write_text(json.dumps({"id": "a", "task": "t", "kind": "nll", "input_ids": [1, 2, 3],
+                                                      "loss_start": 1}) + "\n")
+    for pack, index in (("stq", "1"), ("mxfp4", "2")):
+        (tmp_path / pack).mkdir()
+        (tmp_path / pack / "config.json").write_text("{}")
+        (tmp_path / pack / "model.safetensors.index.json").write_text(index)
+    monkeypatch.setattr(LE.LP, "LoopModel", lambda *a, **k: object())
+    ran = []
+    monkeypatch.setattr(LE, "run_arm", lambda *a, **k: ran.append(1) or [{"id": "a", "task": "t", "kind": "nll",
+                                                                         "nll": float(len(ran))}])
+    for pack, qmm, runs in (("stq", "", 1), ("stq", "", 1), ("mxfp4", "", 2), ("mxfp4", "affine4", 3),
+                            ("mxfp4", "affine4", 3)):
+        monkeypatch.setenv("EXL3_QMM_MOE", qmm)
+        monkeypatch.setattr(sys, "argv", ["loop_eval.py", "--pack", str(tmp_path / pack), "--entries", str(tmp_path / "e"),
+                                          "--items", str(tmp_path / "items.jsonl"), "--out", str(tmp_path / "o"),
+                                          "--arm", "base=base"])
+        LE.main()
+        summary = json.loads((tmp_path / "o" / "summary.json").read_text())
+        assert len(ran) == runs and summary["arms"]["base"]["t"]["nll"] == runs
+        assert summary["base"]["pack"] == str(tmp_path / pack) and summary["base"]["qmm_moe"] == qmm
+
+
 def test_parse_arm():
     assert LE.parse_arm("b=base") == {"name": "b", "kind": "base"}
     assert LE.parse_arm("l=loop:runs/x/ckpt/step-000112@3")["T"] == 3

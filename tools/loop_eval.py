@@ -26,9 +26,10 @@ nll_mask (held-out agent trajectories) -> mean NLL over the loss_mask (assistant
 comparisons of every arm against base and against --control: wins / losses with an exact two-sided sign test, mean NLL
 (and stop log-prob) delta with a paired sign-flip p (10k permutations, seeded).
 Results are cached per arm with a provenance sidecar (arm spec, checkpoint sha256, depth, LoopCD omega/ref, items sha256,
-and a digest of the items' entries: each entry directory's name and its entry.json sha256) and reused only on an exact
-match (review 2026-11-27: a rerun into the same --out used to return the previous checkpoint's numbers; CPU- and
-GPU-produced entries of the same rows are other inputs). summary.json records the entries' producer mix.
+a digest of the items' entries: each entry directory's name and its entry.json sha256, and the base model: the pack's
+config.json and index sha256 and EXL3_QMM_MOE) and reused only on an exact match (review 2026-11-27: a rerun into the
+same --out used to return the previous checkpoint's numbers; CPU- and GPU-produced entries of the same rows are other
+inputs). summary.json records the base model and the entries' producer mix.
 
   MLX_METAL_GPU_ARCH=applegpu_g16s tools/with_gpu_lock.sh loop-eval -- python tools/loop_eval.py --pack <view> \
       --entries <eval entries root> --items evalset/items.jsonl --out runs/loop-eval \
@@ -53,6 +54,7 @@ sys.path.insert(0, str(TREE / "src"))
 from exl3_mlx import block  # noqa: E402
 from exl3_mlx import dsv41_turns as DT  # noqa: E402
 from exl3_mlx import loop as LP  # noqa: E402
+from exl3_mlx import qmm_moe  # noqa: E402
 from exl3_mlx import stqtrain as T  # noqa: E402
 from exl3_mlx.hc import final_collapse  # noqa: E402
 
@@ -204,6 +206,13 @@ def arm_identity(arm, items_sha256, entries_sha256=None):
         ident["adapter_sha256"] = json.loads((adapter_dir(arm["path"]) / "adapter_config.json").read_text())[
             "adapter_sha256"]
     return ident
+
+
+def base_identity(pack):
+    """The base model of a run: the pack's config.json and shard index, and the numeric path of the experts."""
+    files = {n: Path(pack) / n for n in ("config.json", "model.safetensors.index.json")}
+    return {"pack_sha256": {n: T.file_sha256(f) if f.is_file() else None for n, f in files.items()},
+            "qmm_moe": qmm_moe.qmm_moe_mode()}
 
 
 def batches(rows, batch, batch_tokens=0):
@@ -425,11 +434,13 @@ def main():
          "entries_sha256": entries_sha, "producers": producers, "fast": fast})
     results = {}
     items_sha = T.file_sha256(a.items)
+    base = base_identity(a.pack)
     for arm in arms:
         f = out / f"results-{arm['name']}.jsonl"
         fm = out / f"results-{arm['name']}.meta.json"
         ident = arm_identity(arm, items_sha, entries_sha)
         ident["limit"] = a.limit
+        ident["base"] = base
         if fast and fast["metal_xray"]:  # other kernels, not bit-identical: never pair them with cached stock results
             ident["metal_xray"] = True
         cached = cached_results(f, fm, ident, len(items))  # resumable per arm, same provenance
@@ -450,6 +461,7 @@ def main():
     summ = summarize(results, names, a.control)
     summ["arms_spec"] = arms
     summ["items"] = {"path": a.items, "sha256": items_sha, "n": len(items)}
+    summ["base"] = {"pack": a.pack, **base}
     summ["entries"] = {"sha256": entries_sha, "producers": producers}
     (out / "summary.json").write_text(json.dumps(summ, indent=1) + "\n")
     for name, s in summ["arms"].items():
