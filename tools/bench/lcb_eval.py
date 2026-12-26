@@ -5,7 +5,7 @@ The prompt, code extraction, test decoding and grading are the looped-Qwen grade
 (~/experiments/loopedqwen/scripts/eval_public_coding.py: build_lcb_prompt, extract_code, decode_lcb_tests,
 grade_livecodebench), copied unchanged except that a functional answer passes only if its program got past the last
 test case (an answer that exits early with status 0 passed until 2026-12: scores from before can be higher; --regrade
-shows by how much), and that every candidate program runs in a sandbox, because the code under test is model output: sandbox-exec on macOS (no network, writes only to the temp dirs), bubblewrap (`bwrap`) on Linux
+shows by how much; one whose own code ends with such an exit is still tested), and that every candidate program runs in a sandbox, because the code under test is model output: sandbox-exec on macOS (no network, writes only to the temp dirs), bubblewrap (`bwrap`) on Linux
 (no network, a private /tmp, and only the system libraries and this Python visible). It never inherits the operator's
 environment (API keys, HF_TOKEN). Without a working sandbox the tool stops before it sends or grades anything, unless
 --allow-unsandboxed (or LCB_ALLOW_UNSANDBOXED=1) says otherwise. This file stays self-contained: the pod scripts copy it
@@ -208,6 +208,15 @@ def with_end_marker(source):
     return f"{source}\n__import__('os').write(1, b'\\n' + b'{mark[::-1]}'[::-1] + b'\\n')\n", mark
 
 
+def past_clean_exit(source):
+    """Source that runs `source` as the program's own code and goes on when that ends the program with status 0
+    (sys.exit(main()) or unittest.main() at the end of a right answer): the tests behind it decide, not the exit."""
+    return ("try:\n"
+            f"    exec(compile({source!r}, '<answer>', 'exec'), globals())\n"
+            "except SystemExit as _e:\n"
+            "    if _e.code not in (None, 0): raise\n")
+
+
 def reached_end(proc, mark):
     """Did the program of with_end_marker run through, tests included, and exit with 0?"""
     return proc.returncode == 0 and mark in proc.stdout.splitlines()
@@ -335,7 +344,7 @@ def grade_livecodebench(item: dict, code: Optional[str], timeout_s: float = 12.0
         fn_name = meta.get("func_name")
         if not fn_name:
             return False
-        runner = (LCB_IMPORTS + code + "\n\n" + "import json as _json, math as _math, sys as _sys\n"
+        runner = (past_clean_exit(LCB_IMPORTS + code + "\n") + "import io as _io, json as _json, math as _math\n"
                   + "def _eq(g, e):\n"
                   + "    if isinstance(g, tuple): g = list(g)\n"
                   + "    if isinstance(e, float) and isinstance(g, (int, float)) and not isinstance(g, bool):\n"
@@ -343,7 +352,7 @@ def grade_livecodebench(item: dict, code: Optional[str], timeout_s: float = 12.0
                   + "    if isinstance(e, list) and isinstance(g, list) and len(e) == len(g):\n"
                   + "        return all(_eq(x, y) for x, y in zip(g, e))\n"
                   + "    return type(g) is type(e) and g == e if isinstance(e, bool) else g == e\n"
-                  + "_cases = _json.loads(_sys.stdin.read())\n"
+                  + "_cases = _json.loads(_io.open(0, encoding='utf-8').read())\n"  # exit() has closed sys.stdin
                   + "_sol = Solution() if 'Solution' in globals() else None\n"
                   + f"_fn = getattr(_sol, {fn_name!r}, globals().get({fn_name!r}))\n"
                   + "assert _fn is not None\n" + "for _tc in _cases:\n"

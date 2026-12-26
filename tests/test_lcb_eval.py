@@ -69,6 +69,16 @@ def test_what_an_answer_prints_does_not_hide_that_the_tests_ran(extra):
     assert not E.grade_livecodebench(_fn_item(), WRONG + extra)
 
 
+@pytest.mark.parametrize("end", ["def main():\n    pass\nif __name__ == '__main__':\n    sys.exit(main())", "exit()",
+                                 "import unittest\nclass T(unittest.TestCase):\n    def test_add(self):\n        pass\n"
+                                 "if __name__ == '__main__':\n    unittest.main()"])
+def test_a_right_answer_that_ends_with_an_exit_is_still_tested(end):
+    right = "class Solution:\n    def add(self, a, b):\n        return a + b\n"
+    assert E.grade_livecodebench(_fn_item(), right + end)
+    assert not E.grade_livecodebench(_fn_item(), WRONG + end)
+    assert not E.grade_livecodebench(_fn_item(), right + "sys.exit(1)")
+
+
 @needs_sandbox
 def test_model_code_is_sandboxed(tmp_path):
     srv = HTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)  # listening: only the sandbox can refuse the connection
