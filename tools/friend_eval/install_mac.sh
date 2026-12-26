@@ -258,11 +258,14 @@ else
     exit 1
   fi
 
+  # After a complete download: the partial files that an earlier, interrupted one left are of no use any more
+  drop_leftovers() { find "$STQ_PACK/.cache/huggingface/download" -name '*.incomplete' -delete 2>/dev/null || true; }
   DEFAULT_175="$HOME/.sushi/models/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw"
   DEFAULT_270="$HOME/.sushi/models/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw"
   if [ "$STQ_PACK" = "$DEFAULT_175" ] || [ "$STQ_PACK" = "$DEFAULT_270" ]; then
     echo "[dsv41-loop] Downloading $STQ_REPO into ~/.sushi/models via native sushi pull (resumable, no Python needed)..."
     "$SBIN_CHECK" --no-update-check pull "$STQ_REPO" </dev/null
+    drop_leftovers
     REPO_SHORT="${STQ_REPO#beamster/}"
     STQ_PACK="$(find_existing_pack "$REPO_SHORT" || echo "$STQ_PACK")"
   else
@@ -290,8 +293,7 @@ import sys
 from huggingface_hub import snapshot_download
 snapshot_download(repo_id=sys.argv[1], local_dir=sys.argv[2], max_workers=8)
 PY
-    # all there: partial files that an earlier, interrupted download left are of no use any more
-    find "$STQ_PACK/.cache/huggingface/download" -name '*.incomplete' -delete 2>/dev/null || true
+    drop_leftovers
   fi
 fi
 

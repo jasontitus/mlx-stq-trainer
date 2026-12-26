@@ -109,6 +109,19 @@ def test_unfinished_hugging_face_files_and_packs_without_an_index(mac, tmp_path)
     assert mac.install(STQ_PACK_DIR=ssd)[0] == 0 and mac.calls() == []
 
 
+def test_leftovers_of_another_download_do_not_outlive_a_sushi_pull(mac):
+    """run_friend_eval gets the pack with huggingface_hub; if that was interrupted, sushi pull completes the same directory."""
+    default = mac.home / ".sushi" / "models" / f"{REPO}1.75bpw"
+    _partial(default)
+    left = default / ".cache" / "huggingface" / "download" / "x.incomplete"
+    left.parent.mkdir(parents=True)
+    left.write_text("")
+    rc, out = mac.install(GETS="model-layer-01.safetensors")
+    assert rc == 0 and mac.calls() == [f"sushi pull {REPO}1.75bpw"], out
+    rc, out = mac.install(FREE_GIB=0)
+    assert rc == 0 and mac.calls() == [], out
+
+
 def test_a_resumed_download_keeps_its_tier_and_needs_only_the_rest_of_the_space(mac, tmp_path):
     ssd = tmp_path / "ssd"
     get = {"STQ_PACK_DIR": ssd, "GETS": "config.json"}
