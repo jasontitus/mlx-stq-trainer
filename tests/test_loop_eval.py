@@ -218,6 +218,35 @@ def test_an_adapter_arm_beside_a_stem_loop_arm_is_scored_with_its_lora(tmp_path,
     assert _arm_scores(m, f"l=loop:{d}", items, rows) == loop
 
 
+def test_an_arm_is_scored_with_the_lora_rounding_it_was_trained_with(tmp_path):
+    m, d = _stem_ckpt(tmp_path)
+    items = _items()
+    rows = [{"entry": 300 + k, "input_ids": it["input_ids"], "loss_start": it["loss_start"], "i": k}
+            for k, it in enumerate(items)]
+    arm = LE.parse_arm(f"l=loop:{d}")
+    plain, ident = _arm_scores(m, f"l=loop:{d}", items, rows), LE.arm_identity(arm, "i")
+    f = d / "loop" / "loop_config.json"
+    cfg = json.loads(f.read_text())
+    try:
+        cfg["training"]["cfg"]["lora_round"] = "sushi"
+        f.write_text(json.dumps(cfg))
+        rounded = _arm_scores(m, f"l=loop:{d}", items, rows)
+        assert LE.block.LORA_ROUND == ["sushi"] and rounded != plain and LE.arm_identity(arm, "i") != ident
+        _arm_scores(m, "base=base", items, rows)
+        assert LE.block.LORA_ROUND == ["trainer"]
+        cfg["training"]["cfg"]["lora_round"] = ""  # a run without --lora-round
+        f.write_text(json.dumps(cfg))
+        assert _arm_scores(m, f"l=loop:{d}", items, rows) == plain and LE.arm_identity(arm, "i") == ident
+    finally:
+        LE.block.set_lora_round()
+    b20 = tmp_path / "step-000002"
+    (b20 / "adapter").mkdir(parents=True)
+    assert LE.arm_lora_round(LE.parse_arm(f"b=adapter:{b20}")) == "trainer"
+    (b20 / "state.json").write_text('{"lora_round": "sushi"}')
+    for path in (b20, b20 / "adapter"):
+        assert LE.arm_lora_round(LE.parse_arm(f"b=adapter:{path}")) == "sushi"
+
+
 def test_loopcd_arm_at_omega_0_is_the_loop_arm_bit_for_bit_and_moves_the_scores_above(tmp_path):
     m, d = _stem_ckpt(tmp_path)
     items = _items()

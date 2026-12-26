@@ -52,10 +52,7 @@ import numpy as np
 
 TREE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(TREE / "src"))
-from exl3_mlx import (
-    block,  # noqa: E402
-    qmm_moe,  # noqa: E402
-)
+from exl3_mlx import block, qmm_moe  # noqa: E402
 from exl3_mlx import dsv41_turns as DT  # noqa: E402
 from exl3_mlx import loop as LP  # noqa: E402
 from exl3_mlx import stqtrain as T  # noqa: E402
@@ -197,6 +194,19 @@ def entries_identity(rows):
     return h.hexdigest(), dict(sorted(mix.items()))
 
 
+def arm_lora_round(arm):
+    """The LoRA rounding (block.LORA_ROUNDS) the arm's checkpoint was trained with: its loop_config.json or, for a
+    checkpoint of b20_r0_train.py, its state.json; neither names the default."""
+    if arm["kind"] == "base":
+        return "trainer"
+    d = Path(arm["path"])
+    d = d.parent if d.name == "adapter" else d
+    f, st = d / "loop" / "loop_config.json", d / "state.json"
+    training = (json.loads(f.read_text()).get("training") or {}) if f.is_file() else {}
+    state = json.loads(st.read_text()) if st.is_file() else {}
+    return (training.get("cfg") or {}).get("lora_round") or state.get("lora_round") or "trainer"
+
+
 def arm_identity(arm, items_sha256, entries_sha256=None):
     """What an arm's cached results must match to be reused: the arm spec (LoopCD's omega and ref included), the
     scored checkpoint's sha256, the items and their entries. Changing a path, a depth, loop vs loop0, the LoopCD
@@ -208,6 +218,8 @@ def arm_identity(arm, items_sha256, entries_sha256=None):
     if arm["kind"] != "base" and (adapter_dir(arm["path"]) / "adapter_config.json").exists():
         ident["adapter_sha256"] = json.loads((adapter_dir(arm["path"]) / "adapter_config.json").read_text())[
             "adapter_sha256"]
+    if arm_lora_round(arm) != "trainer":  # until 2026-12-26 such checkpoints were scored with the trainer's rounding
+        ident["lora_round"] = arm_lora_round(arm)
     return ident
 
 
@@ -259,6 +271,7 @@ def cached_results(f, fm, ident, n):
 
 def run_arm(model, arm, items, rows, batch, log, batch_tokens=0):
     model.control = False
+    block.set_lora_round(arm_lora_round(arm))
     model.loop_cd_omega, model.loop_cd_ref = float(arm.get("omega", 0.0)), arm.get("ref", "prev")
     if arm["kind"] == "base":
         lora, scale = base_lora(model.layers), 0.0
