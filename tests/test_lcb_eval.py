@@ -94,6 +94,22 @@ def test_linux_sandbox_leaves_nothing_of_the_system_writable():
     assert p.returncode == 0 and p.stdout == "True\n", p.stdout[-500:]
 
 
+@pytest.mark.skipif(E.sandbox_kind() != "bwrap", reason="the Linux sandbox")
+def test_linux_sandbox_starts_a_python_behind_links(tmp_path, monkeypatch):
+    """As uv lays them out: ~/.local/bin/python3.12 is a link to a Python kept elsewhere, a venv made from it links to
+    that link, and other venvs link through a second name of the installation directory."""
+    exe = Path(sys.executable).resolve()
+    (tmp_path / "python-3").symlink_to(exe.parent.parent)
+    for name, to in (("local", exe), ("venv", "../../local/bin/python3"),
+                     ("venv2", tmp_path / "python-3" / "bin" / exe.name)):
+        link = tmp_path / name / "bin" / "python3"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(to)
+        monkeypatch.setattr(E.sys, "executable", str(link))
+        p = E.run_untrusted([str(link), "-c", "print(1)"], capture_output=True, text=True, timeout=30)
+        assert (p.returncode, p.stdout) == (0, "1\n"), (name, p.stderr)
+
+
 def test_model_code_does_not_inherit_the_environment(monkeypatch):
     monkeypatch.setenv("HF_TOKEN", "not-a-real-token")
     p = E.run_untrusted([sys.executable, "-c", "import os\nprint(sorted(os.environ))"], capture_output=True, text=True,

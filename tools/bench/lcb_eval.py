@@ -78,6 +78,24 @@ def _python_dirs():
     return sorted(str(d) for d in dirs if not any(up in dirs for up in d.parents))
 
 
+def _python_links(dirs):
+    """bwrap arguments for the steps from sys.executable to the real program that `dirs` do not show. uv has both kinds:
+    ~/.local/bin/python3.12 is a link, and its venvs go through a second name of the installation (cpython-3.12-linux-..
+    for cpython-3.12.11-linux-..). Without them the sandbox cannot find the program it is told to run."""
+    args, p, seen = [], Path(sys.executable), [Path(d) for d in ("/usr", "/bin", *dirs)]
+    while True:
+        home = p.parent.parent
+        if not any(d in p.parents for d in seen):
+            if home.resolve() in seen:
+                args += ["--ro-bind", str(home), str(home)]
+                seen.append(home)
+            elif p.is_symlink():
+                args += ["--symlink", os.readlink(p), str(p)]
+        if not p.is_symlink():
+            return args
+        p = Path(os.path.normpath(p.parent / os.readlink(p)))
+
+
 def _bwrap_argv(argv, read, work):
     cmd = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL"]
     for d in ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc/alternatives", "/etc/ld.so.cache",
@@ -85,8 +103,10 @@ def _bwrap_argv(argv, read, work):
         cmd += ["--ro-bind-try", d, d]
     # bwrap leaves /proc/sys writable to root, and a write to kernel.core_pattern there runs a program outside
     cmd += ["--proc", "/proc", "--ro-bind-try", "/proc/sys", "/proc/sys", "--dev", "/dev", "--tmpfs", "/tmp"]
-    for d in (*_python_dirs(), *map(str, read)):
+    dirs = _python_dirs()
+    for d in (*dirs, *map(str, read)):
         cmd += ["--ro-bind", d, d]
+    cmd += _python_links(dirs)
     if work is not None:
         cmd += ["--bind", str(work), str(work)]
     return [*cmd, "--setenv", "TMPDIR", "/tmp", "--chdir", str(work) if work is not None else "/tmp", *argv]
