@@ -259,3 +259,53 @@ def test_fullres_eval_counts_the_ranks_on_a_ray_cluster(fullres):
     assert rc == 0 and out.count("Verified all 4/4 TP ranks") == 4, out
     rc, out = fullres.run(RANKS="0 1 2 2")
     assert rc != 0 and "saw 3!" in out, out
+
+
+@pytest.fixture
+def workers(cuda, tmp_path):
+    """Ray workers w1, w2 (and `off`, which ssh cannot reach): their disks are tmp/<host>, reached by stand-ins for ssh and
+    rsync that put that in front of the model's path."""
+    model = tmp_path / "model"
+    cuda.stub("ssh", f"""while [ "$1" = -o ]; do shift 2; done
+h=$1; shift; echo "ssh $h" >> "$CALLS"; [ "$h" != off ] || exit 255
+exec /bin/bash -c "${{*//{str(model).replace('/', chr(92) + '/')}/{str(tmp_path).replace('/', chr(92) + '/')}\\/$h\\/model}}" """)
+    cuda.stub("rsync", f"""for a in "$@"; do prev=$src; src=$last; last=$a; done; src=$prev
+h="${{last%%:*}}"; echo "rsync $h" >> "$CALLS"; [ -z "${{RSYNC_FAILS:-}}" ] || exit 12
+for f in {model}/*; do cp -L "$f" "{tmp_path}/$h/model/"; done""")
+    for h in ("w1", "w2"):
+        (tmp_path / h).mkdir()
+    return cuda
+
+
+def test_the_model_is_copied_to_the_ray_workers_that_lack_it(workers, tmp_path):
+    _pack(tmp_path / "model")
+    _pack(tmp_path / "w1" / "model")
+    half = _pack(tmp_path / "w2" / "model")
+    (half / "model-layer-00.safetensors").unlink()
+    rc, out = workers.run("2", "--cd", "off", MODEL_SYNC_NODES="w1 w2 off")
+    assert rc == 0 and workers.calls("rsync") == ["rsync w2"], out
+    assert (half / "model-layer-00.safetensors").read_text() == "x"
+    assert "WARN: no ssh to Ray worker off" in out and len(workers.calls("grade")) == 1
+    (half / "model-layer-00.safetensors").unlink()
+    rc, out = workers.run("2", "--cd", "off", MODEL_SYNC_NODES="w1 w2", RSYNC_FAILS="1")
+    assert rc == 4 and "could not copy the model to Ray worker w2" in out and len(workers.calls("server")) == 1, out
+
+
+@pytest.mark.parametrize("args,nodes", [((), "10.0.0.2 10.0.0.3"), (("--shared-fs",), "")])
+def test_sparks_launcher_names_the_workers_of_a_running_cluster(tmp_path, args, nodes):
+    kit, venv = tmp_path / "kit", tmp_path / "venv" / "bin"
+    (kit / "vllm_loop").mkdir(parents=True)
+    venv.mkdir(parents=True)
+    shutil.copy(SCRIPT.parent / "run_sparks_vllm_cluster.sh", kit)
+
+    def stub(path, text):
+        path.write_text(text)
+        path.chmod(0o755)
+    stub(kit / "run_friend_eval", '#!/bin/bash\necho "eval $* sync=[${MODEL_SYNC_NODES:-}]"\n')
+    stub(venv / "python", '#!/bin/bash\ncase "$(cat)" in *ray.nodes*) echo 10.0.0.2; echo 10.0.0.3 ;; esac\n')
+    stub(venv / "ray", f"#!{venv / 'python'}\n")
+    stub(venv / "ssh", "#!/bin/bash\nexit 1\n")
+    p = subprocess.run([BASH, str(kit / "run_sparks_vllm_cluster.sh"), "--iface", "lo", *args, "2"], capture_output=True,
+                       text=True, timeout=60, stdin=subprocess.DEVNULL,
+                       env={"PATH": f"{venv}:/usr/bin:/bin", "HOME": str(tmp_path)})
+    assert p.returncode == 0 and f"eval 2 --backend vllm sync=[{nodes}]" in p.stdout, p.stdout + p.stderr

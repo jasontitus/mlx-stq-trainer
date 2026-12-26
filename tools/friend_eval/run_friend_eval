@@ -848,6 +848,27 @@ PY
   fi
 
   check_out_dirs "fullres_" "$MODEL_DIR"
+
+  # Ranks on other nodes open the model at the same path (run_sparks_vllm_cluster.sh passes the nodes of a running Ray
+  # cluster). No --inplace: a shard has its final name only once it is whole, so an interrupted copy is noticed.
+  for w in ${MODEL_SYNC_NODES:-}; do
+    { declare -f has_pack_files; echo 'has_pack_files "$1" || exit 1'; } \
+      | ssh -o BatchMode=yes -o ConnectTimeout=5 "$w" "bash -s -- '$MODEL_DIR'"
+    rc=$?
+    if [ "$rc" = 0 ]; then
+      log "Ray worker $w has the model at $MODEL_DIR"
+    elif [ "$rc" = 255 ]; then
+      log "WARN: no ssh to Ray worker $w: vLLM cannot start unless the model is at $MODEL_DIR there too"
+    else
+      log "Copying $MODEL_DIR to Ray worker $w (~476 GB; --shared-fs skips this)..."
+      if ! ssh -o BatchMode=yes "$w" "mkdir -p '$MODEL_DIR'" \
+        || ! rsync -rLtW --partial-dir=.rsync-partial --exclude .cache --info=progress2 "$MODEL_DIR/" "$w:$MODEL_DIR/"; then
+        echo "FATAL: could not copy the model to Ray worker $w. Every node needs it at $MODEL_DIR (500 GiB)." >&2
+        exit 4
+      fi
+    fi
+  done
+
   for cell in "${CELLS[@]}"; do
     IFS=: read -r d om tag <<< "$cell"
     arm_name="fullres_${CKPT_NAME}_${tag}${SHARD_TAG}"

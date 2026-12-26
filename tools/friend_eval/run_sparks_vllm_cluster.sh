@@ -5,6 +5,7 @@
 #   Case 1 — Sparks are ALREADY joined into a Ray cluster (e.g. NVIDIA's stacked-Sparks playbook):
 #     ./run_sparks_vllm_cluster.sh 2-3
 #     ./run_sparks_vllm_cluster.sh 4-6
+#     The model (~476 GB) is copied over ssh to the workers that lack it; with a shared filesystem, add --shared-fs.
 #
 #   Case 2 — Raw SSH-reachable Sparks (`spark1,spark2,spark3,spark4` or IPs over 200GbE QSFP / LAN):
 #     ./run_sparks_vllm_cluster.sh --sparks 192.168.100.1,192.168.100.2,192.168.100.3,192.168.100.4 -- 2-3
@@ -290,6 +291,8 @@ PY
         ssh -o BatchMode=yes "$wip" "bash -s -- '$KIT_DIR' '$KIT_DIR/vllm_loop' '1'" <<< "$NODE_SETUP_SH" || true
       fi
     done
+    # The workers read the model from their own disks: run_friend_eval copies it to those that lack it
+    [ "$SHARED_FS" = "1" ] || export MODEL_SYNC_NODES="$(echo $REMOTE_IPS)"
   fi
 fi
 
