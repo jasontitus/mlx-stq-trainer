@@ -10,6 +10,7 @@ Provides two drop-in acceleration paths for `exl3_mlx.block.Layer`:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import struct
@@ -616,6 +617,20 @@ class QMMExpertBank:
         return dxs, dws
 
 
+def disk_bank_path(cache_dir: str | Path, W, mode_name: str) -> Path:
+    """The cache file of layer W's converted experts. The name carries the identity of the weights file they come from
+    (real path, size, time of change) and how it is decoded, so packs can share a directory and a changed pack is
+    converted again."""
+    name = f"layer_{getattr(W, 'layer', 0):02d}_{mode_name}"
+    src = getattr(W, "banks_path", None)
+    if src is not None:
+        real = Path(src).resolve()
+        st = real.stat()
+        ident = f"{real}|{st.st_size}|{st.st_mtime_ns}|{getattr(W, 'expert_dec', None)!r}"
+        name += "_" + hashlib.sha256(ident.encode()).hexdigest()[:12]
+    return Path(cache_dir) / f"{name}.safetensors"
+
+
 class DiskStreamedQMMBank(QMMExpertBank):
     """File-backed `.safetensors` QMMExpertBank that keeps `0 GB` wired in VRAM when idle.
 
@@ -701,9 +716,7 @@ class DiskStreamedQMMBank(QMMExpertBank):
         batch_experts: int = 16,
     ) -> "DiskStreamedQMMBank":
         if st_path is None:
-            cache_root = Path(os.environ.get("EXL3_QMM_DISK_CACHE_DIR", "/tmp/exl3_qmm_cache"))
-            layer_id = getattr(W, "layer", 0)
-            st_path = cache_root / f"layer_{layer_id:02d}_{mode_name}.safetensors"
+            st_path = disk_bank_path(os.environ.get("EXL3_QMM_DISK_CACHE_DIR", "/tmp/exl3_qmm_cache"), W, mode_name)
         p = Path(st_path)
         if p.is_file():
             loaded = mx.load(str(p))
@@ -885,7 +898,7 @@ def get_or_build_stq_qmm_bank(W) -> QMMExpertBank | None:
         t0 = time.perf_counter()
         tc = int(os.environ.get("EXL3_QMM_TOKEN_CHUNK", "1024"))
         if use_disk_stream:
-            st_p = Path(disk_cache_dir) / f"layer_{layer_id:02d}_{mode}.safetensors"
+            st_p = disk_bank_path(disk_cache_dir, W, mode)
             bank = DiskStreamedQMMBank.from_stq_layer(W, mode_name=mode, st_path=st_p, token_chunk=tc)
             loc = f"mmap:{st_p}"
         else:

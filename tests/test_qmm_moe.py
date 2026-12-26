@@ -462,3 +462,50 @@ def test_stq_pack_with_an_index_is_not_taken_for_mxfp4(tmp_path, monkeypatch):
     monkeypatch.setattr(stqtrain.stq, "read_tensor", lambda path, name: mx.zeros((1,)))
     model = stqtrain.Model(stq_pack)
     assert model.weights[36] == (36, "trunk_quant", "expert_quant")
+
+
+def test_disk_banks_of_two_packs_do_not_share_a_file(tmp_path, monkeypatch):
+    """The disk cache was named by layer and mode only: a second pack got the first pack's experts without a word."""
+    monkeypatch.setenv("EXL3_QMM_MOE", "h128_affine4")
+    monkeypatch.setenv("EXL3_QMM_ALL_LAYERS", "0")
+    monkeypatch.setenv("EXL3_QMM_OFFLOAD_NONCORE", "1")
+    monkeypatch.setenv("EXL3_QMM_DISK_CACHE_DIR", str(tmp_path / "cache"))
+    built = []
+
+    class _Layer:
+        layer = 21
+
+        def __init__(self, pack, seed):
+            pack.mkdir(exist_ok=True)
+            self.file = pack / "model-layer-21.safetensors"
+            if not self.file.exists():
+                self.file.write_bytes(b"x" * 64)
+            self.banks_path, self.seed = str(self.file), seed
+            self.config = {"n_routed_experts": 2}
+
+        def expert(self, e):
+            built.append((self.seed, e))
+            rng = np.random.default_rng(self.seed * 10 + e)
+            return tuple(block.STQ(mx.array(rng.normal(size=(128, 128)).astype(np.float16)), mx.ones((128,)), mx.ones((128,)))
+                         for _ in range(3))
+
+    def bank(pack, seed):
+        qmm_moe.clear_qmm_cache()  # a new process
+        built.clear()
+        b = qmm_moe.get_or_build_stq_qmm_bank(_Layer(pack, seed))
+        assert isinstance(b, qmm_moe.DiskStreamedQMMBank)
+        return b, np.array(mx.load(str(b.st_path))["w1"])
+
+    a, wa = bank(tmp_path / "a", 1)
+    b, wb = bank(tmp_path / "b", 2)
+    assert built and a.st_path != b.st_path and not np.array_equal(wa, wb)
+    again, _ = bank(tmp_path / "a", 1)
+    assert not built and again.st_path == a.st_path
+    view = tmp_path / "view"  # prefix/root_view.py links the pack's files: the same weights, the same cache
+    view.mkdir()
+    (view / "model-layer-21.safetensors").symlink_to(tmp_path / "a" / "model-layer-21.safetensors")
+    assert bank(view, 1)[0].st_path == a.st_path and not built
+    (tmp_path / "a" / "model-layer-21.safetensors").write_bytes(b"y" * 65)  # the pack was quantized again
+    _, wc = bank(tmp_path / "a", 3)
+    assert built and not np.array_equal(wa, wc)
+    qmm_moe.clear_qmm_cache()
