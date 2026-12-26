@@ -49,6 +49,7 @@ Rules:
 - Always emit exactly ONE ```tool_call\n{...}\n``` block per turn. Call `finish` only after `run_tests` passes and you have verified edge cases.
 """
 
+TEST_TIMEOUT_S = 15  # one run of a task's public or hidden tests
 TOOL_BLOCK_RE = re.compile(r"```(?:tool_call|json)?\s*(\{.*?\})\s*```", re.DOTALL)
 
 
@@ -2098,8 +2099,17 @@ TASKS: list[dict[str, Any]] = [
 ]
 
 
+def _run_edited_code(argv: list[str], cwd: pathlib.Path) -> tuple[bool, str]:
+    """(exit 0, output). Code that hangs has failed: its timeout must not escape and end the whole run."""
+    try:
+        proc = run_untrusted(argv, work=cwd, capture_output=True, text=True, errors="replace", timeout=TEST_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return False, f"timeout: still running after {TEST_TIMEOUT_S} s"
+    return proc.returncode == 0, (proc.stdout + proc.stderr).strip()
+
+
 def _run_pytest_quiet(cwd: pathlib.Path, target: str) -> tuple[bool, str]:
-    proc = run_untrusted(
+    ok, out = _run_edited_code(
         [sys.executable, "-c", (
             "import importlib.util, pathlib, sys, traceback\n"
             "p = pathlib.Path(sys.argv[1])\n"
@@ -2113,24 +2123,14 @@ def _run_pytest_quiet(cwd: pathlib.Path, target: str) -> tuple[bool, str]:
             "        getattr(m, k)(); ran += 1\n"
             "print(f'OK ({ran} tests passed)')\n"
         ), str(cwd / target)],
-        work=cwd,
-        capture_output=True,
-        text=True,
-        timeout=15,
+        cwd,
     )
-    out = (proc.stdout + proc.stderr).strip()
-    return proc.returncode == 0, out[-3000:]
+    return ok, out[-3000:]
 
 
 def _grade_hidden(cwd: pathlib.Path, hidden_code: str) -> tuple[bool, str]:
-    proc = run_untrusted(
-        [sys.executable, "-c", hidden_code],
-        work=cwd,
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    return proc.returncode == 0, (proc.stdout + proc.stderr).strip()[-2000:]
+    ok, out = _run_edited_code([sys.executable, "-c", hidden_code], cwd)
+    return ok, out[-2000:]
 
 
 def _parse_tool_call(text: str) -> dict[str, Any] | None:
@@ -2327,6 +2327,8 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     t_batch = time.perf_counter()
     results = []
+    partial = out_dir / "results.partial.jsonl"  # finished tasks survive a run that dies; replaced by results.jsonl
+    partial.write_text("")
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.concurrency)) as ex:
         futs = {
             ex.submit(run_one_task, t, args.server, args.model, args.max_turns, args.max_tokens, args.request_timeout): t["task_id"]
@@ -2335,6 +2337,8 @@ def main() -> None:
         for fut in concurrent.futures.as_completed(futs):
             r = fut.result()
             results.append(r)
+            with partial.open("a") as f:
+                f.write(json.dumps(r) + "\n")
             print(
                 f"[agentic16:{args.arm}] {r['task_id']:28s} pass={r['passed']} (pub={r['public_passed']}, hid={r['hidden_passed']}) "
                 f"turns={r['turns']} tok={r['completion_tokens']} wall={r['wall_s']:.1f}s",
@@ -2345,6 +2349,7 @@ def main() -> None:
     with (out_dir / "results.jsonl").open("w") as f:
         for r in results:
             f.write(json.dumps(r) + "\n")
+    partial.unlink()
 
     n = len(results)
     p = sum(bool(r["passed"]) for r in results)

@@ -1,5 +1,6 @@
 """tools/bench/agentic_tool_eval.py: the sandbox around the workspace a model edits, and how a run is scored. The model
 is a fake chat server; every program here is written in the test."""
+import json
 import os
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -73,3 +74,61 @@ def test_without_a_sandbox_no_task_starts(tmp_path, monkeypatch):
     with pytest.raises(SystemExit, match="no working sandbox"):
         A.main()
     assert not (tmp_path / "o").exists()
+
+
+TASK = {"task_id": "t", "prompt": "Fix mod.py.", "gold_edits": [], "hidden_test": "import mod\nassert mod.OK",
+        "files": {"mod.py": "OK = False\n", "test_public.py": "import mod\ndef test_a():\n    assert mod.OK\n"}}
+
+
+def _call(**call):
+    return {"choices": [{"finish_reason": "stop", "message": {
+        "content": "```tool_call\n" + json.dumps(call) + "\n```"}}], "usage": {"completion_tokens": 10}}
+
+
+def _edit(new):
+    return _call(tool="edit_file", path="mod.py", old="OK = False", new=new)
+
+
+def _run_main(tmp_path, monkeypatch, tasks, chat, *extra):
+    """main() over `tasks` with chat(task_id, turn) as the model."""
+    turns = {}
+
+    def request(server, model, messages, **kw):
+        tid = messages[1]["content"].split("`")[1]
+        turns[tid] = turns.get(tid, 0) + 1
+        return chat(tid, turns[tid])
+    monkeypatch.setattr(A, "TASKS", tasks)
+    monkeypatch.setattr(A, "_chat_request", request)
+    monkeypatch.setattr(sys, "argv", ["x", "--out", str(tmp_path / "o"), "--concurrency", "1", *extra])
+    A.main()
+
+
+def _results(tmp_path):
+    rows = [json.loads(x) for x in (tmp_path / "o" / "results.jsonl").read_text().splitlines()]
+    return {r["task_id"]: r for r in rows}, json.loads((tmp_path / "o" / "summary.json").read_text())
+
+
+def test_a_patch_that_hangs_fails_its_task_and_not_the_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(A, "TEST_TIMEOUT_S", 2)
+    edits = {"good": "OK = True", "hang": "OK = True\nwhile True: pass",
+             "bytes": "OK = True\nimport sys\nsys.stdout.buffer.write(b'\\xff')"}
+    tasks = [dict(TASK, task_id=t) for t in edits]
+    _run_main(tmp_path, monkeypatch, tasks, lambda t, n: _edit(edits[t]) if n == 1 else _call(tool="finish"))
+    rows, summary = _results(tmp_path)
+    assert {t: r["passed"] for t, r in rows.items()} == {"good": True, "hang": False, "bytes": True}
+    assert "timeout" in rows["hang"]["hidden_log"] and (summary["n"], summary["pass"]) == (3, 2)
+
+
+def test_finished_tasks_survive_a_run_that_dies(tmp_path, monkeypatch):
+    (tmp_path / "o").mkdir()
+    (tmp_path / "o" / "results.jsonl").write_text("an earlier run\n")
+
+    def chat(t, n):
+        if t == "b":
+            raise KeyboardInterrupt
+        return _edit("OK = True") if n == 1 else _call(tool="finish")
+    with pytest.raises(KeyboardInterrupt):
+        _run_main(tmp_path, monkeypatch, [dict(TASK, task_id=t) for t in "ab"], chat)
+    kept = [json.loads(x) for x in (tmp_path / "o" / "results.partial.jsonl").read_text().splitlines()]
+    assert [(r["task_id"], r["passed"]) for r in kept] == [("a", True)]
+    assert (tmp_path / "o" / "results.jsonl").read_text() == "an earlier run\n"
