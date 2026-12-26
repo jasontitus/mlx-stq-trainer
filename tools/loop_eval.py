@@ -40,6 +40,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -429,6 +430,8 @@ def main():
         fm = out / f"results-{arm['name']}.meta.json"
         ident = arm_identity(arm, items_sha, entries_sha)
         ident["limit"] = a.limit
+        if fast and fast["metal_xray"]:  # other kernels, not bit-identical: never pair them with cached stock results
+            ident["metal_xray"] = True
         cached = cached_results(f, fm, ident, len(items))  # resumable per arm, same provenance
         if cached is not None:
             results[arm["name"]] = cached

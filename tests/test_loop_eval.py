@@ -92,7 +92,9 @@ def test_summary_pairs_by_item_position_when_ids_repeat():
         LE.summarize({"base": res["base"], "loop": res["loop"][:2]}, ["base", "loop"], None)
 
 
-def test_apply_fast_sets_the_combined_flags_and_spec_batch():
+def test_apply_fast_sets_the_combined_flags_and_spec_batch(monkeypatch):
+    monkeypatch.delenv("EXL3_METAL_XRAY_FAST", raising=False)
+
     class M:
         fast_spec_batch = False
     m = M()
@@ -100,10 +102,41 @@ def test_apply_fast_sets_the_combined_flags_and_spec_batch():
         got = LE.apply_fast(m, 6.0)
         assert m.fast_spec_batch is True
         assert got == {"prefetch": 4, "lazy_decode": True, "expert_f32": True, "expert_cache_gb": 6.0, "compile": True,
-                       "spec_batch": True}
+                       "spec_batch": True, "metal_xray": False}
+        from exl3_mlx import stq_metal_xray
+        installed = []
+        monkeypatch.setattr(stq_metal_xray, "install", lambda: installed.append(1))
+        monkeypatch.setenv("EXL3_METAL_XRAY_FAST", "1")
+        got = LE.apply_fast(m, 6.0)
+        assert installed == [1] and got["metal_xray"] is True and got["expert_f32"] is False
     finally:
         LE.block.set_fast()  # back to the defaults (OFF)
     assert LE.block.FAST == LE.block.FAST_DEFAULTS
+
+
+def test_main_fast_runs_and_xray_results_are_cached_apart(tmp_path, monkeypatch):
+    """main() with --fast on a stand-in model: it used to stop on a NameError after the model had loaded."""
+    entry = tmp_path / "e" / "x"
+    entry.mkdir(parents=True)
+    (entry / "entry.json").write_text(json.dumps({"key": {"tokens_hex": LE.T.tokens_hex([1, 2])}}))
+    (tmp_path / "items.jsonl").write_text(json.dumps({"id": "a", "task": "t", "kind": "nll", "input_ids": [1, 2, 3],
+                                                      "loss_start": 1}) + "\n")
+    from exl3_mlx import stq_metal_xray
+    monkeypatch.setattr(stq_metal_xray, "install", lambda: True)
+    monkeypatch.setattr(LE.LP, "LoopModel", lambda *a, **k: type("M", (), {"fast_spec_batch": False})())
+    ran = []
+    monkeypatch.setattr(LE, "run_arm", lambda *a, **k: ran.append(1) or [{"id": "a", "task": "t", "kind": "nll",
+                                                                         "nll": 1.0}])
+    args = ["--pack", "p", "--entries", str(tmp_path / "e"), "--items", str(tmp_path / "items.jsonl"), "--out",
+            str(tmp_path / "o"), "--arm", "base=base"]
+    monkeypatch.setattr(sys, "argv", ["loop_eval.py", *args, "--fast"])
+    try:
+        for env, runs in (("0", 1), ("0", 1), ("1", 2), ("1", 2)):  # each kernel set reuses only its own results
+            monkeypatch.setenv("EXL3_METAL_XRAY_FAST", env)
+            LE.main()
+            assert len(ran) == runs
+    finally:
+        LE.block.set_fast()
 
 
 def test_parse_arm():
