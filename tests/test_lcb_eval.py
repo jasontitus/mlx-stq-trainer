@@ -81,6 +81,19 @@ def test_linux_sandbox_hides_files_processes_and_privileges(tmp_path):
     assert time.perf_counter() - t0 < 10  # the child holding the pipes died with the sandbox
 
 
+@pytest.mark.skipif(E.sandbox_kind() != "bwrap", reason="the Linux sandbox")
+def test_linux_sandbox_leaves_nothing_of_the_system_writable():
+    """Run as root (a GPU pod) this finds more than file modes hide: /proc/sys/kernel/core_pattern was writable."""
+    walk = ("import os\nn = 0\nfor d in ('/proc/sys', '/proc/irq', '/proc/bus', '/usr/bin', '/etc'):\n"
+            "    for r, _, fs in os.walk(d):\n"
+            "        for f in fs:\n"
+            "            n += 1\n"
+            "            if os.access(os.path.join(r, f), os.W_OK): print(r, f)\n"
+            "print(n > 100)")
+    p = E.run_untrusted([sys.executable, "-c", walk], capture_output=True, text=True, timeout=30)
+    assert p.returncode == 0 and p.stdout == "True\n", p.stdout[-500:]
+
+
 def test_model_code_does_not_inherit_the_environment(monkeypatch):
     monkeypatch.setenv("HF_TOKEN", "not-a-real-token")
     p = E.run_untrusted([sys.executable, "-c", "import os\nprint(sorted(os.environ))"], capture_output=True, text=True,

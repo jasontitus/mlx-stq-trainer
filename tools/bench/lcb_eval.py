@@ -83,7 +83,8 @@ def _bwrap_argv(argv, read, work):
     for d in ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc/alternatives", "/etc/ld.so.cache",
               "/etc/localtime"):
         cmd += ["--ro-bind-try", d, d]
-    cmd += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
+    # bwrap leaves /proc/sys writable to root, and a write to kernel.core_pattern there runs a program outside
+    cmd += ["--proc", "/proc", "--ro-bind-try", "/proc/sys", "/proc/sys", "--dev", "/dev", "--tmpfs", "/tmp"]
     for d in (*_python_dirs(), *map(str, read)):
         cmd += ["--ro-bind", d, d]
     if work is not None:
