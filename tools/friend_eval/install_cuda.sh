@@ -105,9 +105,9 @@ for snap in "${HF_HOME:-$HOME/.cache/huggingface}/hub/models--deepseek-ai--DeepS
   fi
 done
 
-# 6. Auto-select Engram cpu_offload vs disk_offload based on host RAM (47.2 GiB/rank = 188.8 GiB at TP=4)
+# 6. Auto-select Engram cpu_offload vs disk_offload based on host RAM (188.8 GiB in total: 47.2 GiB/rank at TP=4, 23.6 at TP=8)
 HOST_RAM_GIB=$(awk '/MemTotal:/ {print int($2/1048576)}' /proc/meminfo 2>/dev/null || echo 512)
-if [ "${HOST_RAM_GIB:-512}" -lt 230 ] && [ "${TP:-4}" -lt 8 ]; then
+if [ "${HOST_RAM_GIB:-512}" -lt 230 ]; then
   DEFAULT_ENGRAM='{"disk_offload":true}'
   DEFAULT_UTIL="0.82"
 else

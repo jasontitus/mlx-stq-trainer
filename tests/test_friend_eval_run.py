@@ -309,3 +309,34 @@ def test_sparks_launcher_names_the_workers_of_a_running_cluster(tmp_path, args, 
                        text=True, timeout=60, stdin=subprocess.DEVNULL,
                        env={"PATH": f"{venv}:/usr/bin:/bin", "HOME": str(tmp_path)})
     assert p.returncode == 0 and f"eval 2 --backend vllm sync=[{nodes}]" in p.stdout, p.stdout + p.stderr
+
+
+def _memory(m, gib):
+    m.stub("awk", f'case "$*" in *MemTotal*) echo {gib} ;; *) exec /usr/bin/awk "$@" ;; esac')
+
+
+def test_eight_sparks_get_the_shared_memory_settings(cuda, fullres, tmp_path):
+    """TP=8 on 119 GiB nodes: 0.95 of the memory for vLLM and 23.6 GiB of pinned Engram tables do not fit in it."""
+    _on_ray(cuda)
+    cuda.extra.update(RAY_GPUS="8", RANKS="0 1 2 3 4 5 6 7")
+    _pack(tmp_path / "model")
+    small = '--engram-config {"disk_offload":true}', "--gpu-memory-utilization 0.80"
+    for gib, want in ((119, small), (500, ('--engram-config {"cpu_offload":true}', "--gpu-memory-utilization 0.95"))):
+        _memory(cuda, gib)
+        rc, out = cuda.run("2", "--cd", "off")
+        served = cuda.calls("server")[-1]
+        assert rc == 0 and "--tensor-parallel-size 8" in served and all(w in served for w in want), out + served
+    _memory(fullres, 119)
+    rc, out = fullres.run()
+    served = fullres.calls("server")[-1]
+    assert rc == 0 and "--tensor-parallel-size 8" in served and all(w in served for w in small), out + served
+
+
+@pytest.mark.parametrize("gib,tp,want", [(119, 8, "disk 0.82"), (119, 4, "disk 0.82"), (500, 8, "cpu 0.92")])
+def test_cuda_launcher_settings_follow_the_memory(tmp_path, gib, tp, want):
+    text = (SCRIPT.parent / "install_cuda.sh").read_text()
+    block = text[text.index("HOST_RAM_GIB="):text.index("# 7. Write reusable")]
+    p = subprocess.run([BASH, "-c", f'awk() {{ echo {gib}; }}; TP={tp}\n{block}\necho "$DEFAULT_ENGRAM $DEFAULT_UTIL"'],
+                       capture_output=True, text=True)
+    kind, util = want.split()
+    assert p.stdout.strip() == f'{{"{kind}_offload":true}} {util}', p.stdout + p.stderr

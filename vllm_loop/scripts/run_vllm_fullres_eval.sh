@@ -4,7 +4,7 @@
 #   - Single-node 4x/8x >=94GB GPUs (H200, B200, RTX PRO 6000 96GB SM120, H100 NVL)
 #   - Multi-node Merged NVIDIA DGX Sparks (4x or 8x 128GB GB10 SM121 over Ray + 200GbE QSFP)
 #     * Auto-propagates DSV41_LOOP_* & CUDA_HOME env vars across Ray workers
-#     * Auto-switches to NVMe disk_offload on <200 GiB unified-memory nodes at TP<8 (avoids 47.2 GiB/rank Engram OOM)
+#     * Auto-switches to NVMe disk_offload on <200 GiB unified-memory nodes (avoids Engram OOM: 47.2 GiB/rank at TP=4, 23.6 at TP=8)
 #     * Hard-verifies all TP ranks bound dsv41_loop weights before starting generation
 set -euo pipefail
 
@@ -62,9 +62,9 @@ if [ "$CG_BYTES" != "max" ] && [ -n "$CG_BYTES" ]; then CG_GB=$(( CG_BYTES / 107
 [ "$NGPU" -ge 4 ] || { log "FATAL: need >= 4 total GPUs (local or Ray cluster), got $NGPU"; exit 2; }
 [ "$VRAM_MIB" -ge 90000 ] || { log "FATAL: need >= 90 GiB VRAM/unified memory per GPU, got ${VRAM_MIB} MiB"; exit 2; }
 
-# Unified-memory DGX Spark check (<200 GiB node RAM at TP<8):
+# Unified-memory DGX Spark check (<200 GiB node RAM):
 # DeepSeek-V4.1 has two Engram layers (1 & 14) totaling 47.2 GiB/rank if cpu_offload=true.
-if [ "${CG_GB:-512}" -lt 200 ] && [ "$NGPU" -lt 8 ]; then
+if [ "${CG_GB:-512}" -lt 200 ]; then
   ENGRAM_CFG='{"disk_offload":true}'
   GPU_UTIL="0.80"
   MAX_SEQS="12"

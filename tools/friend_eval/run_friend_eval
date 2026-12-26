@@ -795,9 +795,10 @@ else
 
   # Detect unified-memory DGX Spark (128 GB = ~119 GiB MemTotal shared between CPU & GPU!):
   # At TP=4, DeepSeek-V4.1 has TWO Engram layers totaling 47.2 GiB/rank if cpu_offload=true (which + 78 GiB weights OOMs 128 GB!).
-  # On <200 GiB unified-RAM nodes at TP<8, use disk_offload=true (reads Engram from NVMe via preadv) + 0.80 util!
+  # On <200 GiB unified-RAM nodes, use disk_offload=true (reads Engram from NVMe via preadv) + 0.80 util! At TP=8 too:
+  # there it is 23.6 GiB/rank, but 0.95 of the shared memory for vLLM leaves no room for it.
   NODE_RAM_GIB=$(awk '/MemTotal:/ {print int($2/1048576)}' /proc/meminfo 2>/dev/null || echo 512)
-  if [ "${NODE_RAM_GIB:-512}" -lt 200 ] && [ "${VLLM_TP:-4}" -lt 8 ]; then
+  if [ "${NODE_RAM_GIB:-512}" -lt 200 ]; then
     ENGRAM_CFG='{"disk_offload":true}'
     GPU_UTIL="0.80"
     MAX_SEQS="12"
