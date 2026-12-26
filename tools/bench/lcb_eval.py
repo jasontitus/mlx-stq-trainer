@@ -13,7 +13,8 @@ import run_untrusted from here.
 
 DeepSeek settings (docs/LOOP_SFT_PILOT_2026-11-27.md): reasoning_effort high, max_tokens 32768, temperature 1.0,
 top_p 1.0, a fixed seed, ONE request at a time (sushi gains nothing from concurrency). Cap hits (finish_reason "length")
-are recorded per arm. Resumable: problems already in results.jsonl are skipped.
+are recorded per arm. Resumable: problems already in results.jsonl are skipped; a rerun into an --out that holds
+results of another model, arm label or sampling setting is refused.
 
   python tools/bench/lcb_eval.py --server http://127.0.0.1:11434 --problems test6.jsonl --ids lcb60.txt \
       --arm base --out runs/bench/lcb60-base
@@ -374,6 +375,32 @@ def summarize(results):
     return s
 
 
+RESUME_KEYS = ("model", "arm", "effort", "max_tokens", "temperature", "top_p", "seed")
+
+
+def check_resume(out, now, rows):
+    """Refuse to add to, or summarize, results made with other settings: `now` against the newest config.<time>.json
+    and the rows' own arm labels. A key the old config lacks, or that is None now (the model, when nothing is left to
+    ask), is not compared."""
+    if not rows:
+        return
+    old = {}
+    configs = sorted(Path(out).glob("config.*.json"))
+    if configs:
+        old = json.loads(configs[-1].read_text())
+    diff = [f"{k}: {old[k]!r} there, {now[k]!r} now" for k in RESUME_KEYS
+            if k in old and now.get(k) is not None and old[k] != now[k]]
+    arms = sorted({r["arm"] for r in rows if r.get("arm") is not None} - {now["arm"]})
+    if arms and not any(d.startswith("arm:") for d in diff):
+        diff.append(f"arm: rows of {arms} there, {now['arm']!r} now")
+    if diff:
+        raise SystemExit(f"{out} holds {len(rows)} results made with other settings ({'; '.join(diff)}). Use a new "
+                         "--out: they would be mixed into, or reported as, this run's score.")
+    if old.get("server") not in (None, now["server"]):
+        print(f"WARNING: {out} was started against {old['server']}, now {now['server']}: make sure it serves the same "
+              "model and loop settings", file=sys.stderr, flush=True)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--problems", default=None, help="LiveCodeBench jsonl (e.g. loopedqwen data/public_benchmarks/test6.jsonl)")
@@ -443,15 +470,19 @@ def main(argv=None):
         print(json.dumps(summ))
         return
     # a row that recorded a request error is not a result: the resume requests it again
-    done = ({json.loads(x)["question_id"] for x in res_f.read_text().splitlines() if x.strip() and not json.loads(x).get("error")}
-            if res_f.exists() else set())
+    have = ([r for r in map(json.loads, filter(str.strip, res_f.read_text().splitlines())) if not r.get("error")]
+            if res_f.exists() else [])
+    done = {r["question_id"] for r in have}
     pending = [it for it in items if it["question_id"] not in done]
     if pending:
         sandbox = require_sandbox(a.allow_unsandboxed)  # before the first request: they cost hours
         model = a.model or model_id(a.server)
+        check_resume(out, dict(vars(a), model=model), have)
         (out / f"config.{time.strftime('%Y%m%d-%H%M%S')}.json").write_text(
             json.dumps({**vars(a), "model": model, "n_items": len(items), "n_pending": len(pending),
                         "sandbox": sandbox}, indent=1) + "\n")
+    else:
+        check_resume(out, vars(a), have)
     import threading
     from concurrent.futures import ThreadPoolExecutor
     lock, grade_lock = threading.Lock(), threading.Lock()

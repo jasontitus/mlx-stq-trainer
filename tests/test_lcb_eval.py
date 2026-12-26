@@ -328,3 +328,44 @@ def test_run_scripts_check_the_sandbox_before_they_load_a_model(tmp_path, script
     assert not calls.exists()
     (w / grader / "lcb_eval.py").write_text("raise SystemExit(0)\n")
     assert "no sandbox for the generated code" not in go().stdout
+
+
+def test_resume_refuses_results_of_another_configuration(tmp_path, monkeypatch, capsys):
+    probs = tmp_path / "p.jsonl"
+    probs.write_text("".join(json.dumps(_stdin_item(q)) + "\n" for q in ("a", "b")))
+    first = tmp_path / "first.txt"
+    first.write_text("a\n")
+    reply = {"choices": [{"finish_reason": "stop", "message": {"content": f"```python\n{ADD}\n```"}}], "usage": {}}
+    asked = []
+    monkeypatch.setattr(E, "chat", lambda server, model, prompt, a: asked.append(a) or reply)
+    out = tmp_path / "o"
+
+    def run(*extra, arm="base", model="m", ids=None):
+        E.main(["--problems", str(probs), "--out", str(out), "--arm", arm, "--model", model,
+                *(["--ids", str(ids)] if ids else []), *extra])
+    run(ids=first)
+    before = sorted((p.name, p.read_bytes()) for p in out.iterdir())
+    for what, kw in {"max_tokens": dict(extra=["--max-tokens", "65536"]), "seed": dict(extra=["--seed", "43"]),
+                     "effort": dict(extra=["--effort", "low"]), "temperature": dict(extra=["--temperature", "0"]),
+                     "top_p": dict(extra=["--top-p", "0.9"]), "arm": dict(arm="loop_T2"),
+                     "model": dict(model="m2")}.items():
+        for ids in (None, first):  # with a problem left to ask, and with nothing left but the summary
+            with pytest.raises(SystemExit, match=f"other settings.*{what}: "):
+                run(*kw.get("extra", []), ids=ids, **{k: v for k, v in kw.items() if k != "extra"})
+    assert sorted((p.name, p.read_bytes()) for p in out.iterdir()) == before and len(asked) == 1
+    capsys.readouterr()
+    run("--server", "http://127.0.0.1:9", "--request-timeout", "5")  # the same model elsewhere: a warning, not a stop
+    assert "make sure it serves the same model" in capsys.readouterr().err
+    assert json.loads((out / "summary.json").read_text())["n"] == 2 and len(asked) == 2
+
+
+def test_resume_reads_directories_from_before_the_check(tmp_path):
+    now = dict(model=None, arm="base", effort="high", max_tokens=32768, temperature=1.0, top_p=1.0, seed=42, server="s")
+    rows = [{"question_id": "a", "arm": "base"}]
+    E.check_resume(tmp_path, now, rows)  # no config file at all
+    (tmp_path / "config.20261128-000000.json").write_text(json.dumps({"model": "m", "max_tokens": 65536}))
+    E.check_resume(tmp_path, now, [])  # a failed start left only its config
+    (tmp_path / "config.20261129-000000.json").write_text(json.dumps({"model": "m", "max_tokens": 32768}))
+    E.check_resume(tmp_path, now, rows)  # the newest one counts
+    with pytest.raises(SystemExit, match="rows of \\['ctl'\\]"):
+        E.check_resume(tmp_path, now, rows + [{"question_id": "b", "arm": "ctl"}])

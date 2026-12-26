@@ -444,6 +444,56 @@ print("\n" + md_text)
 PY
 }
 
+# Result directories are named after the adapter, the depth and the effort only, and the grader skips every problem a
+# directory already holds. So before a server starts, refuse a directory whose results come from another token cap,
+# endpoint, model pack, adapter export or omega. friend_run.json records them; a directory from before it is compared
+# by what the grader's own config.<time>.json has.
+check_out_dirs() {  # <name prefix> <what is served: the endpoint URL or the model directory>
+  local cell d om tag eff name bad=0 cells=("${CELLS[@]}")
+  [ "$BACKEND" = "endpoint" ] && cells=("0:0:")
+  for cell in "${cells[@]}"; do
+    IFS=: read -r d om tag <<< "$cell"
+    for eff in "${EFFORTS[@]}"; do
+      name="$1${CKPT_NAME}${tag:+_$tag}"
+      if [ "$USE_EFFORT_SUFFIX" != "1" ]; then name="$name$SHARD_TAG"
+      elif [ "$BACKEND" = "endpoint" ]; then name="${name}_e${eff}$SHARD_TAG"
+      else name="$name${SHARD_TAG}_e${eff}"; fi
+      "$PY" - "$OUT_ROOT/$name" "$MAX_TOKENS" "$2" "$CKPT_DIR" "$om" <<'PY' || bad=1
+import hashlib, json, pathlib, sys
+out, max_tokens, served, ckpt, omega = sys.argv[1:]
+out = pathlib.Path(out)
+def sha(d, *names):
+    files = [pathlib.Path(d) / n for n in names]
+    return hashlib.sha256(b"".join(f.read_bytes() for f in files if f.is_file())).hexdigest()
+now = {"max_tokens": int(max_tokens)}
+if "://" in served:
+    now["server"] = served
+else:
+    now["model_sha256"] = sha(served, "config.json", "model.safetensors.index.json")
+    now["adapter_sha256"] = sha(ckpt, "loop.json")
+    now["omega"] = float(omega)
+f, rf = out / "friend_run.json", out / "results.jsonl"
+rows = [x for x in rf.read_text().splitlines() if x.strip() and not json.loads(x).get("error")] if rf.is_file() else []
+if not rows:
+    out.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps(now, indent=1) + "\n")
+    raise SystemExit(0)
+configs = sorted(out.glob("config.*.json"))
+old = json.loads((f if f.is_file() else configs[-1]).read_text()) if f.is_file() or configs else {}
+diff = [f"{k}: {old[k]} there, {now[k]} now" for k in now if k in old and old[k] != now[k]]
+if diff:
+    raise SystemExit(f"FATAL: {out} holds {len(rows)} results from other settings ({'; '.join(diff)}). "
+                     "They would be reported as this run's. Use another --out (or --arm-label with --endpoint).")
+unknown = [k for k in now if k not in old]
+if unknown:
+    print(f"WARNING: {out} holds {len(rows)} results that do not record {', '.join(unknown)}: they are reused; use "
+          "another --out if any of these changed", file=sys.stderr)
+PY
+    done
+  done
+  [ "$bad" = 0 ] || exit 2
+}
+
 # ==============================================================================
 # BACKEND 0: Already-Running OpenAI-Compatible Endpoint (--endpoint <url>)
 # ==============================================================================
@@ -454,6 +504,7 @@ if [ "$BACKEND" = "endpoint" ]; then
   if [[ "$EP_URL" == */v1 ]]; then
     API_BASE_FLAG=(--api-base)
   fi
+  check_out_dirs "" "$EP_URL"
   for eff in "${EFFORTS[@]}"; do
     eff_tag=""
     [ "$USE_EFFORT_SUFFIX" = "1" ] && eff_tag="_e${eff}"
@@ -549,6 +600,8 @@ from huggingface_hub import snapshot_download
 snapshot_download(repo_id=sys.argv[1], local_dir=sys.argv[2], max_workers=8)
 PY
   fi
+
+  check_out_dirs "" "$STQ_PACK"
 
   find_sushi_bin() {
     local d=$1
@@ -717,6 +770,7 @@ snapshot_download(repo_id=sys.argv[1], local_dir=sys.argv[2], max_workers=12)
 PY
   fi
 
+  check_out_dirs "fullres_" "$MODEL_DIR"
   for cell in "${CELLS[@]}"; do
     IFS=: read -r d om tag <<< "$cell"
     arm_name="fullres_${CKPT_NAME}_${tag}${SHARD_TAG}"
