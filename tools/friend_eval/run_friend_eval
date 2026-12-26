@@ -933,6 +933,8 @@ SH
 
     # CRITICAL: VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY ensures Ray copies DSV41_LOOP_* & CUDA_HOME to all remote Spark workers!
     # RAY_DEDUP_LOGS=0: otherwise Ray folds the ranks' "bound weights" lines, which the check below counts, into one.
+    # The last three: ablations that a shell may still export score another model under this arm's name. Set to 0, not
+    # unset, so that Ray also overrides what its workers were started with.
     unset PYTORCH_CUDA_ALLOC_CONF
     env \
       VLLM_ENGINE_READY_TIMEOUT_S=3600 \
@@ -945,6 +947,7 @@ SH
       DSV41_LOOP_ZERO="0" \
       DSV41_LOOP_CD_OMEGA="$om" \
       DSV41_LOOP_CD_REF="prev" \
+      DSV41_LOOP_CONTROL_T1=0 DSV41_LOOP_ANCHOR_ONLY=0 DSV41_LOOP_DISABLE_LORA=0 \
       "$VLLM_BIN" serve "$MODEL_DIR" \
         --served-model-name "deepseek-v41-flash-1017" \
         --host 127.0.0.1 --port "$port" \
@@ -979,11 +982,14 @@ SH
       exit 1
     fi
 
-    # Verify all TP ranks actually bound the dsv41_loop adapter when depth > 1 (zero chance of silent stock T=1 fallback!)
+    # Verify all TP ranks actually bound the dsv41_loop adapter when depth > 1 (zero chance of silent stock T=1 fallback!),
+    # with the depth and omega of this arm
     if [ "$d" -gt 1 ]; then
-      bound_cnt=$({ grep -o "dsv41_loop: bound weights on tp_rank=[0-9]*" "$out_dir/vllm.log" 2>/dev/null || true; } | sort -u | wc -l | tr -d ' ')
+      om3="$("$PY" -c 'import sys; print("%.3f" % float(sys.argv[1]))' "$om")"  # as the plugin prints it
+      bound_cnt=$({ grep "dsv41_loop: bound weights on .*(depth=$d zero=[^ ]* cd_omega=$om3 " "$out_dir/vllm.log" 2>/dev/null || true; } \
+        | grep -o "tp_rank=[0-9]*" | sort -u | wc -l | tr -d ' ')
       if [ "$bound_cnt" -lt "$VLLM_TP" ]; then
-        log "FATAL: Expected $VLLM_TP TP ranks to bind dsv41_loop weights, but saw $bound_cnt in $out_dir/vllm.log!"
+        log "FATAL: Expected $VLLM_TP TP ranks to bind dsv41_loop weights with depth=$d cd_omega=$om3, but saw $bound_cnt in $out_dir/vllm.log!"
         grep "dsv41_loop" "$out_dir/vllm.log" || true
         kill -TERM "$spid" 2>/dev/null || true
         exit 6

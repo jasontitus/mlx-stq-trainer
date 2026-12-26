@@ -167,6 +167,13 @@ def test_interrupted_downloads_go_on_at_the_next_run(mac, tmp_path):
     assert rc == 3 and mac.calls("hf") == want and f"unfinished download of {PACK_175}" in out, out
 
 
+# what the plugin makes of its environment, and the end of its "bound weights" line
+SETTINGS = """d="$DSV41_LOOP_DEPTH"; [ "${DSV41_LOOP_CONTROL_T1:-0}" = 0 ] || d=1
+at="device=cuda:0 (depth=$d zero=False cd_omega=$(printf %.3f "$DSV41_LOOP_CD_OMEGA") entries=1 core=16 coda=4 anchor_only=False)"
+echo "ablations ${DSV41_LOOP_CONTROL_T1:-0}${DSV41_LOOP_ANCHOR_ONLY:-0}${DSV41_LOOP_DISABLE_LORA:-0}" >> "$CALLS"
+"""
+
+
 @pytest.fixture
 def cuda(tmp_path):
     if subprocess.run([BASH, "-c", 'set -u; a=(); : "${a[@]}"'], capture_output=True).returncode:
@@ -174,9 +181,9 @@ def cuda(tmp_path):
     m = Machine(tmp_path)
     m.stub("nvidia-smi", "for i in 0 1 2 3; do echo $i; done")
     m.stub("ray", 'echo "0.0/${RAY_GPUS:-0}.0 GPU"; [ -n "${RAY_GPUS:-}" ]')
-    m.stub("vllm", f'[ "$2" != --help ] || exit 0\n{SERVER}')
+    m.stub("vllm", f'[ "$2" != --help ] || exit 0\n{SETTINGS}SERVER_LOG="${{SERVER_LOG//@/$at}}"\n{SERVER}')
     m.extra["HF_MODEL_DIR"] = tmp_path / "model"
-    m.extra["SERVER_LOG"] = "".join(f"dsv41_loop: bound weights on tp_rank={i} device=cuda:0\\n" for i in range(4))
+    m.extra["SERVER_LOG"] = "".join(f"dsv41_loop: bound weights on tp_rank={i}/4 @\\n" for i in range(4))
     return m
 
 
@@ -297,14 +304,14 @@ def test_a_signal_ends_a_download(request, tmp_path, which, sig, group, want):
 
 
 # vLLM on a Ray cluster: like Ray's driver, folds lines that differ only in numbers unless RAY_DEDUP_LOGS=0
-RAY_LOG = """if [ "${RAY_DEDUP_LOGS:-1}" = 0 ]; then for i in ${RANKS:-0 1 2 3}; do echo "(RayWorkerWrapper pid=7$i) dsv41_loop: bound weights on tp_rank=$i device=cuda:0"; done
-else echo "(RayWorkerWrapper pid=70) dsv41_loop: bound weights on tp_rank=0 device=cuda:0"
-echo "(RayWorkerWrapper pid=71) dsv41_loop: bound weights on tp_rank=1 device=cuda:0 [repeated 3x across cluster]"; fi
+RAY_LOG = """if [ "${RAY_DEDUP_LOGS:-1}" = 0 ]; then for i in ${RANKS:-0 1 2 3}; do echo "(RayWorkerWrapper pid=7$i) dsv41_loop: bound weights on tp_rank=$i/4 $at"; done
+else echo "(RayWorkerWrapper pid=70) dsv41_loop: bound weights on tp_rank=0/4 $at"
+echo "(RayWorkerWrapper pid=71) dsv41_loop: bound weights on tp_rank=1/4 $at [repeated 3x across cluster]"; fi
 """
 
 
 def _on_ray(m):
-    m.stub("vllm", f'[ "$2" != --help ] || exit 0\n{RAY_LOG}{SERVER}')
+    m.stub("vllm", f'[ "$2" != --help ] || exit 0\n{SETTINGS}{RAY_LOG}{SERVER}')
     m.extra.update(SERVER_LOG="", RAY_GPUS="4")
 
 
@@ -315,6 +322,24 @@ def test_ranks_are_counted_on_a_ray_cluster(cuda, tmp_path):
     assert rc == 0 and "Verified all 4/4 TP ranks" in out and "--distributed-executor-backend ray" in cuda.calls("server")[0], out
     rc, out = cuda.run("2", "--cd", "off", RANKS="0 1 2 2")  # one rank twice is not two ranks
     assert rc == 6 and "saw 3 in" in out, out
+
+
+def test_ranks_with_another_depth_or_omega_do_not_count(cuda, tmp_path):
+    _pack(tmp_path / "model")
+    for depth, omega, ok in (("2", "0.300", True), ("1", "0.300", False), ("2", "0.000", False)):
+        log = "".join(f"dsv41_loop: bound weights on tp_rank={i}/4 device=cuda:0 (depth={depth} zero=False "
+                      f"cd_omega={omega} entries=1)\\n" for i in range(4))
+        rc, out = cuda.run("2", "--cd", "on", SERVER_LOG=log)
+        assert rc == (0 if ok else 6) and ("with depth=2 cd_omega=0.300, but saw 0 in" in out) != ok, out
+
+
+@pytest.mark.parametrize("which", ["cuda", "fullres"])
+def test_ablations_left_in_the_shell_do_not_reach_the_server(request, tmp_path, which):
+    m = request.getfixturevalue(which)
+    _pack(tmp_path / "model")
+    rc, out = m.run(*(["2", "--cd", "off"] if which == "cuda" else []), DSV41_LOOP_CONTROL_T1=1,
+                    DSV41_LOOP_ANCHOR_ONLY=1, DSV41_LOOP_DISABLE_LORA=1)
+    assert rc == 0 and set(m.calls("ablations")) == {"ablations 000"}, out
 
 
 FULLRES = SCRIPT.parent.parent.parent / "vllm_loop" / "scripts" / "run_vllm_fullres_eval.sh"

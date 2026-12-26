@@ -172,6 +172,8 @@ start_server() {
   local tag=$1 depth=$2 zero=$3 omega=$4 ref=$5 ckdir=$6
   stop_server
   log "Starting vLLM server [$tag]: ckpt=$ckdir depth=$depth zero=$zero omega=$omega ref=$ref tp=$NGPU (${EXTRA_DIST[*]:-local}) engram=$ENGRAM_CFG"
+  # The last three: ablations that a shell may still export score another model under this arm's name. Set to 0, not
+  # unset, so that Ray also overrides what its workers were started with.
   env \
     VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY="DSV41_LOOP_,CUDA_,NCCL_,GLOO_,TP_,TORCH_,FLASHINFER_" \
     VLLM_RAY_EXTRA_ENV_VARS_TO_COPY="DSV41_LOOP_DIR,DSV41_LOOP_DEPTH,DSV41_LOOP_ZERO,DSV41_LOOP_CD_OMEGA,DSV41_LOOP_CD_REF,DSV41_LOOP_ANCHOR_ONLY,CUDA_HOME,CUDA_PATH,LIBRARY_PATH,LD_LIBRARY_PATH,PATH" \
@@ -180,6 +182,7 @@ start_server() {
     DSV41_LOOP_ZERO="$zero" \
     DSV41_LOOP_CD_OMEGA="$omega" \
     DSV41_LOOP_CD_REF="$ref" \
+    DSV41_LOOP_CONTROL_T1=0 DSV41_LOOP_ANCHOR_ONLY=0 DSV41_LOOP_DISABLE_LORA=0 \
     vllm serve "$M" \
       --served-model-name "deepseek-v41-flash-1017" \
       --host 127.0.0.1 --port 8000 \
@@ -204,10 +207,12 @@ start_server() {
     if curl -sf http://127.0.0.1:8000/health >/dev/null 2>&1; then
       log "vLLM server [$tag] READY in $((i*2))s"
       if [ "$depth" -gt 1 ]; then
-        local bound_cnt
-        bound_cnt=$({ grep -o "dsv41_loop: bound weights on tp_rank=[0-9]*" "$R/logs/vllm_${tag}.log" 2>/dev/null || true; } | sort -u | wc -l | tr -d ' ')
+        local bound_cnt om3
+        om3="$(python -c 'import sys; print("%.3f" % float(sys.argv[1]))' "$omega")"  # as the plugin prints it
+        bound_cnt=$({ grep "dsv41_loop: bound weights on .*(depth=$depth zero=[^ ]* cd_omega=$om3 " "$R/logs/vllm_${tag}.log" 2>/dev/null || true; } \
+          | { grep -o "tp_rank=[0-9]*" || true; } | sort -u | wc -l | tr -d ' ')
         if [ "$bound_cnt" -lt "$NGPU" ]; then
-          log "FATAL: Expected $NGPU TP ranks to bind dsv41_loop weights, saw $bound_cnt!"
+          log "FATAL: Expected $NGPU TP ranks to bind dsv41_loop weights with depth=$depth cd_omega=$om3, saw $bound_cnt!"
           grep "dsv41_loop" "$R/logs/vllm_${tag}.log" || true
           return 1
         fi
