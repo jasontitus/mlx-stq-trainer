@@ -95,6 +95,8 @@ from .phase_gate import (
     PhaseGateTracker,
     StepLoopPlan,
     finalize_core_exit,
+    parse_request_loop_control,
+    track_new_request,
     update_core_exit_state,
 )
 
@@ -981,6 +983,44 @@ def run_looped_layers(
             _set_layer_lora_active(model.layers[lid], False)
 
 
+def _install_admission_check(cfg: LoopRuntimeConfig) -> None:
+    """Reject invalid per-request loop overrides (`vllm_xargs`) while the engine core takes the request in.
+
+    `EngineCore.preprocess_add_request` sees every request, from the Python and the Rust front end, before it is
+    scheduled, and turns a `VLLMValidationError` into an error for that client only. (`SamplingParams` validation would
+    not do: the Rust front end skips it, and the engine core reruns it where an exception ends its input thread.)
+    """
+    try:
+        from vllm.v1.engine.core import EngineCore
+
+        orig_preprocess = EngineCore.preprocess_add_request
+    except (ImportError, AttributeError) as e:
+        logger.warning("dsv41_loop: cannot check loop overrides on admission (%s); invalid ones run as defaults", e)
+        return
+    if getattr(orig_preprocess, "_dsv41_loop_check", False):
+        return
+    try:
+        from vllm.exceptions import VLLMValidationError as error_cls
+    except ImportError:
+        error_cls = ValueError
+
+    def preprocess_add_request(self: Any, request: Any) -> Any:
+        out = orig_preprocess(self, request)  # first: it keeps the multimodal cache in step with the front end's
+        try:
+            parse_request_loop_control(
+                getattr(getattr(request, "sampling_params", None), "extra_args", None),
+                server_max_depth=cfg.depth,
+                default_depth=cfg.depth,
+                default_cd_omega=cfg.cd_omega,
+            )
+        except ValueError as e:
+            raise error_cls(str(e)) from e
+        return out
+
+    preprocess_add_request._dsv41_loop_check = True
+    EngineCore.preprocess_add_request = preprocess_add_request
+
+
 def register() -> None:
     """vLLM general plugin entry point."""
     global _REGISTERED
@@ -1032,6 +1072,9 @@ def register() -> None:
     if cfg.depth == 1 and not effective_control:
         logger.info("dsv41_loop depth=1 (stock mode): skipping model patching for bitwise identity.")
         return
+
+    if cfg.dynamic_depth and not cfg.zero and not effective_control:  # as for the PhaseGateTracker hooks
+        _install_admission_check(cfg)
 
     if current_platform.is_device_capability_family(120):
         try:
@@ -1447,14 +1490,7 @@ def _install_hopper_state_and_graph_hooks(cfg: LoopRuntimeConfig, bundle: LoopAd
             orig_add_req(self, req_index, new_req_data)
             tracker: PhaseGateTracker | None = getattr(self, "_dsv41_phase_tracker", None)
             if tracker is not None:
-                sampling = getattr(new_req_data, "sampling_params", None)
-                tracker.add_request(
-                    new_req_data.req_id,
-                    req_index,
-                    prefill_token_ids=getattr(new_req_data, "prefill_token_ids", None),
-                    num_computed_tokens=int(getattr(new_req_data, "num_computed_tokens", 0)),
-                    extra_args=getattr(sampling, "extra_args", None),
-                )
+                track_new_request(tracker, req_index, new_req_data)
 
         def patched_remove_request(self: Any, req_id: str) -> None:
             orig_remove_req(self, req_id)

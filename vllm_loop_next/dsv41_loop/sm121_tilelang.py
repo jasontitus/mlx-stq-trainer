@@ -39,6 +39,7 @@ from .phase_gate import (
     StepLoopPlan,
     finalize_core_exit,
     get_host_token_table,
+    track_new_request,
     update_core_exit_state,
 )
 from .plugin import mirror_swa_pass_kv
@@ -1417,14 +1418,7 @@ def _install_sm121_state_and_graph_hooks(cfg: Any, bundle: Any, sm121_mod: Any) 
             orig_add_req(self, req_index, new_req_data)
             tracker: PhaseGateTracker | None = getattr(self, "_dsv41_phase_tracker", None)
             if tracker is not None:
-                sampling = getattr(new_req_data, "sampling_params", None)
-                tracker.add_request(
-                    new_req_data.req_id,
-                    req_index,
-                    prefill_token_ids=getattr(new_req_data, "prefill_token_ids", None),
-                    num_computed_tokens=int(getattr(new_req_data, "num_computed_tokens", 0)),
-                    extra_args=getattr(sampling, "extra_args", None),
-                )
+                track_new_request(tracker, req_index, new_req_data)
 
         def patched_remove_request(self: Any, req_id: str) -> None:
             orig_remove_req(self, req_id)

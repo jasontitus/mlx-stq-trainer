@@ -23,6 +23,7 @@ blending for `vllm_loop_next` Upgrades A & C:
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
@@ -30,6 +31,8 @@ import numpy as np
 import torch
 
 from .math_ops import HaltHeadWeights, loop_cd_per_token
+
+logger = logging.getLogger("dsv41_loop")
 
 # Verified against `/data/models/DeepSeek-V4.1-Flash-1214/tokenizer.json`
 # and `/data/models/DeepSeek-V4.1-Flash-1214-UNCENSORED-FP8/tokenizer.json`.
@@ -806,6 +809,30 @@ class PhaseGateTracker:
         )
         self.last_plan = plan
         return plan
+
+
+def track_new_request(tracker: PhaseGateTracker, req_index: int, new_req_data: Any) -> None:
+    """Register a scheduled request with the tracker inside the GPU worker; never raises on bad overrides.
+
+    `plugin._install_admission_check` rejects bad overrides before they are scheduled. A worker exception is fatal for
+    the whole engine, so whatever still gets here (a vLLM build without that hook) runs with the server defaults.
+    """
+    sampling = getattr(new_req_data, "sampling_params", None)
+    kwargs: dict[str, Any] = {
+        "prefill_token_ids": getattr(new_req_data, "prefill_token_ids", None),
+        "num_computed_tokens": int(getattr(new_req_data, "num_computed_tokens", 0)),
+    }
+    try:
+        tracker.add_request(
+            new_req_data.req_id, req_index, extra_args=getattr(sampling, "extra_args", None), **kwargs
+        )
+    except ValueError as e:
+        logger.error(
+            "dsv41_loop: request %s has an invalid loop override (%s); using the server defaults",
+            new_req_data.req_id,
+            e,
+        )
+        tracker.add_request(new_req_data.req_id, req_index, **kwargs)
 
 
 @dataclass
