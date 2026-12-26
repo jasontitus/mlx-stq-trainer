@@ -163,6 +163,11 @@ def test_results_of_another_base_model_are_not_reused(tmp_path, monkeypatch):
         summary = json.loads((tmp_path / "o" / "summary.json").read_text())
         assert len(ran) == runs and summary["arms"]["base"]["t"]["nll"] == runs
         assert summary["base"]["pack"] == str(tmp_path / pack) and summary["base"]["qmm_moe"] == qmm
+        if len(ran) == 1:
+            first = [(tmp_path / "o" / f"results-base.{x}").read_text() for x in ("jsonl", "meta.json")]
+        elif len(ran) == 2:  # replaced, not lost
+            assert [next((tmp_path / "o").glob(f"results-base.{x}.*.old")).read_text()
+                    for x in ("jsonl", "meta.json")] == first
 
 
 def test_parse_arm():

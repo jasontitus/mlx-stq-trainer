@@ -29,7 +29,7 @@ Results are cached per arm with a provenance sidecar (arm spec, checkpoint sha25
 a digest of the items' entries: each entry directory's name and its entry.json sha256, and the base model: the pack's
 config.json and index sha256 and EXL3_QMM_MOE) and reused only on an exact match (review 2026-11-27: a rerun into the
 same --out used to return the previous checkpoint's numbers; CPU- and GPU-produced entries of the same rows are other
-inputs). summary.json records the base model and the entries' producer mix.
+inputs); results that do not match are computed again and kept as results-<arm>.*.<time>.old. summary.json records the base model and the entries' producer mix.
 
   MLX_METAL_GPU_ARCH=applegpu_g16s tools/with_gpu_lock.sh loop-eval -- python tools/loop_eval.py --pack <view> \
       --entries <eval entries root> --items evalset/items.jsonl --out runs/loop-eval \
@@ -467,10 +467,14 @@ def main():
             log({"arm": arm["name"], "reused": str(f)})
             continue
         if f.exists():
-            log({"arm": arm["name"], "stale": str(f), "recomputing": "provenance differs or missing"})
+            log({"arm": arm["name"], "stale": str(f), "recomputing": "provenance differs or missing; the old results "
+                 "are kept beside the new ones as *.old"})
         t1 = time.perf_counter()
         res = run_arm(model, arm, items, rows, a.batch, log, a.batch_tokens)
-        fm.unlink(missing_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        for old in (f, fm):  # hours of work, and perhaps right: a sidecar from before a new key matches nothing
+            if old.exists():
+                old.rename(old.with_name(f"{old.name}.{stamp}.old"))
         f.write_text("".join(json.dumps(r) + "\n" for r in res))
         fm.write_text(json.dumps(ident) + "\n")
         results[arm["name"]] = res
