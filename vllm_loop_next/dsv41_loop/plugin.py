@@ -1014,8 +1014,8 @@ def _install_admission_check(cfg: LoopRuntimeConfig) -> None:
                 default_depth=cfg.depth,
                 default_cd_omega=cfg.cd_omega,
             )
-        except ValueError as e:
-            raise error_cls(str(e)) from e
+        except Exception as e:  # whatever the client's value does to the parser, it is that request's error
+            raise error_cls(f"invalid loop override: {e}") from e
         return out
 
     preprocess_add_request._dsv41_loop_check = True

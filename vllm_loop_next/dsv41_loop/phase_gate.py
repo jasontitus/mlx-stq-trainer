@@ -140,7 +140,7 @@ def parse_request_loop_control(
             ht = float(raw_ht)
             if ht <= 0.0:
                 halt_threshold = None
-            elif ht > 1.0:
+            elif not ht <= 1.0:  # also NaN
                 raise ValueError(f"loop_halt_threshold={ht} must be in (0.0, 1.0] or <=0/None")
             else:
                 halt_threshold = ht
@@ -826,7 +826,7 @@ def track_new_request(tracker: PhaseGateTracker, req_index: int, new_req_data: A
         tracker.add_request(
             new_req_data.req_id, req_index, extra_args=getattr(sampling, "extra_args", None), **kwargs
         )
-    except ValueError as e:
+    except Exception as e:  # not only ValueError: a number no float holds, a value too deep to print, ...
         logger.error(
             "dsv41_loop: request %s has an invalid loop override (%s); using the server defaults",
             new_req_data.req_id,

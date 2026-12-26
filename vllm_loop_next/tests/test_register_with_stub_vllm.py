@@ -95,13 +95,19 @@ def _req(i, extra_args):
 
 
 BAD = [{"loop_depth": 4}, {"loop_depth": 2.0}, {"loop_cd_omega": 3}, {"dsv41_loop": {"loop_cd_ref": "x"}}]
+NESTED: list = []
+for _ in range(100_000):
+    NESTED = [NESTED]
+# numbers no float holds, NaN, and a value too deep to be printed: other errors than ValueError, or none at all
+ODD = [{"loop_cd_omega": 10**400}, {"loop_halt_threshold": 10**400}, {"loop_depth": 10**5000},
+       {"loop_halt_threshold": float("nan")}, {"loop_cd_omega": float("nan")}, {"loop_cd_ref": NESTED}]
 
 
 def test_invalid_override_is_refused_when_the_engine_takes_the_request_in(vllm):
     plugin.register()
     core = sys.modules["vllm.v1.engine.core"].EngineCore()
-    for i, bad in enumerate(BAD):
-        with pytest.raises(VLLMValidationError, match="loop_"):
+    for i, bad in enumerate(BAD + ODD):
+        with pytest.raises(VLLMValidationError, match="loop_" if bad in BAD else None):
             core.preprocess_add_request(_req(i, bad))
     for ok in (None, {}, {"loop_depth": 2, "loop_cd_omega": 0.25}, {"other": 1}):
         req = _req(9, ok)
@@ -133,14 +139,14 @@ def test_invalid_override_never_raises_in_the_worker(vllm, which, caplog):
         vllm("vllm.models.deepseek_v4_1.nvidia.model_state", DeepseekV41ModelState=cls)
         sm121_tilelang._install_sm121_state_and_graph_hooks(cfg, BUNDLE, mod)
     state = cls(None, nn.Module(), None, torch.device("cpu"))
-    for i, bad in enumerate(BAD):
+    for i, bad in enumerate(BAD + ODD):
         state.add_request(i, _req(i, bad))
         ctrl = state._dsv41_phase_tracker.get_request_state(f"r{i}")[2]
-        assert (ctrl.depth, ctrl.cd_omega, ctrl.cd_ref) == (3, 0.0, "prev")
+        assert (ctrl.depth, ctrl.cd_omega, ctrl.cd_ref, ctrl.halt_threshold) == (3, 0.0, "prev", None)
         assert f"request r{i} has an invalid loop override" in caplog.text
-    state.add_request(8, _req(8, {"loop_depth": 2}))
-    assert state._dsv41_phase_tracker.get_request_state("r8")[2].depth == 2
-    assert state.added == ["r0", "r1", "r2", "r3", "r8"]
+    state.add_request(20, _req(20, {"loop_depth": 2}))
+    assert state._dsv41_phase_tracker.get_request_state("r20")[2].depth == 2
+    assert state.added == [f"r{i}" for i in range(10)] + ["r20"]
 
 
 def _on_sm12x(monkeypatch):
