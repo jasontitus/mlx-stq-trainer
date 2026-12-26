@@ -13,6 +13,7 @@ import pytest
 
 TREE = Path(__file__).resolve().parent.parent
 GUARD = TREE / "tools" / "run_guard.sh"
+BASH = os.environ.get("TEST_BASH", "/bin/bash")  # macOS ships 3.2
 
 STUB = r'''
 import json, os, sys, time
@@ -44,11 +45,11 @@ def _start(tmp, n, slow_at, flag="--capacity"):
     return run, w
 
 
-def _guard(tmp, run, wpid, ref):
+def _guard(tmp, run, wpid, ref, **env_more):
     (tmp / "ref.json").write_text(json.dumps(ref))
-    env = dict(os.environ, GUARD_EXEC="env", GUARD_PY=sys.executable, GUARD_INTERVAL="1", GUARD_ATTACH_S="20",
-               GUARD_FREE_GB="0")
-    return subprocess.run(["/bin/bash", str(GUARD), str(wpid), str(run), str(tmp / "ref.json")], env=env,
+    env = {**os.environ, "GUARD_EXEC": "env", "GUARD_PY": sys.executable, "GUARD_INTERVAL": "1", "GUARD_ATTACH_S": "20",
+           "GUARD_FREE_GB": "0", **env_more}
+    return subprocess.run([BASH, str(GUARD), str(wpid), str(run), str(tmp / "ref.json")], env=env,
                           capture_output=True, text=True, timeout=120)
 
 
@@ -83,10 +84,79 @@ def test_breach_between_samples_is_caught(tmp_path):
     (tmp_path / "ref.json").write_text(json.dumps(env_ref))
     env = dict(os.environ, GUARD_EXEC="env", GUARD_PY=sys.executable, GUARD_INTERVAL="4", GUARD_ATTACH_S="20",
                GUARD_FREE_GB="0")
-    g = subprocess.run(["/bin/bash", str(GUARD), str(w.pid), str(run), str(tmp_path / "ref.json")], env=env,
+    g = subprocess.run([BASH, str(GUARD), str(w.pid), str(run), str(tmp_path / "ref.json")], env=env,
                        capture_output=True, text=True, timeout=120)
     w.wait(timeout=30)
     assert g.returncode == 3 and "TRIGGER: step 2 took 5.0s" in g.stdout and not (run / "FINISHED").exists(), g.stdout
+
+
+CONN = r'''#!/bin/bash
+# stands in for ssh: no connection from the 2nd sample until <down for> s later
+c="$(cat "$0.calls" 2>/dev/null || echo 0)"; echo $((c + 1)) > "$0.calls"
+if [ -e "$0.downed" ]; then [ "$(date +%s)" -ge "$(cat "$0.downed")" ] || exit 255
+elif [ "$c" -ge 3 ]; then echo $(( $(date +%s) + DOWN_S )) > "$0.downed"; exit 255; fi
+exec "$@"
+'''
+
+
+def _conn(tmp):
+    (tmp / "conn.sh").write_text(CONN)
+    return f"/bin/bash {tmp / 'conn.sh'}"
+
+
+def _alive(run):
+    st = subprocess.run(["ps", "-o", "stat=", "-p", (run / "trainer.pid").read_text()], capture_output=True, text=True)
+    return st.stdout.strip()[:1] not in ("", "Z")  # nobody may reap an orphan in a container
+
+
+def test_stop_is_repeated_until_the_connection_is_back(tmp_path):
+    run, w = _start(tmp_path, 60, 0)
+    g = _guard(tmp_path, run, w.pid, {"step_time_limit_s": 60}, GUARD_EXEC=_conn(tmp_path), DOWN_S="6",
+               GUARD_STOP_RETRY_S="1")
+    alive = _alive(run)
+    w.kill() if alive else w.wait(timeout=30)
+    assert not alive and g.returncode == 3 and "stop confirmed" in g.stdout, g.stdout
+    assert not (run / "FINISHED").exists()
+
+
+def test_stop_that_never_arrives_is_not_reported_as_a_stop(tmp_path):
+    run, w = _start(tmp_path, 25, 0)
+    g = _guard(tmp_path, run, w.pid, {"step_time_limit_s": 60}, GUARD_EXEC=_conn(tmp_path), DOWN_S="600",
+               GUARD_STOP_RETRY_S="1", GUARD_STOP_S="4")
+    alive = _alive(run)
+    w.terminate()
+    w.wait(timeout=30)
+    assert alive and g.returncode == 5 and "STOP NOT DELIVERED" in g.stdout, g.stdout
+
+
+def test_trainer_is_stopped_when_its_wrapper_was_killed(tmp_path):
+    import threading
+    run, w = _start(tmp_path, 40, 6)
+    threading.Thread(target=w.wait, daemon=True).start()
+    threading.Timer(3, w.kill).start()  # SIGKILL: no cleanup, the trainer lives on
+    g = _guard(tmp_path, run, w.pid, {"step_time_limit_s": 2.0})
+    alive = _alive(run)
+    if alive:
+        os.kill(int((run / "trainer.pid").read_text()), 9)
+    assert not alive and g.returncode == 3 and "TRIGGER: step 6" in g.stdout, g.stdout
+
+
+def test_launcher_passes_on_an_undelivered_stop(tmp_path):
+    """launch_guarded.sh with a stand-in ssh (runs the command here) and a stand-in guard."""
+    import shutil
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "ssh").write_text('''#!/bin/bash
+while [ "$1" = -o ]; do shift 2; done; shift
+case "$*" in *launch*) echo 4242 ;; *HUP*) exit 255 ;; esac
+''')
+    (tmp_path / "bin" / "ssh").chmod(0o755)
+    shutil.copy(TREE / "tools" / "launch_guarded.sh", tmp_path)
+    for guard_rc, want in ((5, 5), (3, 3), (0, 255)):
+        (tmp_path / "run_guard.sh").write_text(f'echo "guard attached pid=1 "; exit {guard_rc}\n')
+        p = subprocess.run([BASH, str(tmp_path / "launch_guarded.sh"), "n", "-", "x"], capture_output=True, text=True,
+                           timeout=60, env=dict(os.environ, PATH=f"{tmp_path / 'bin'}:{os.environ['PATH']}",
+                                                LAUNCH_LOGDIR=str(tmp_path / "logs"), HOME=str(tmp_path)))
+        assert p.returncode == want, p.stdout + p.stderr
 
 
 def test_wrapper_without_trainer_fails_closed(tmp_path):

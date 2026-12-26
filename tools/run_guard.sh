@@ -7,20 +7,51 @@
 #    "sample n=..."; triggers: swap > GUARD_SWAP_MB | pressure == 4 | free < GUARD_FREE_GB | a completed step slower than
 #    the limit (REF step_time_limit_s, or 'own' = 2x the median of this run's steps 1-8, default 431.4 s)
 #  - a failed sample read, or a gap between samples > 3 x GUARD_INTERVAL (detach) -> STOP the run (fail closed)
-#  - any trigger: SIGTERM the wrapper (its cleanup ends the trainer), log TRIGGER, exit 3
+#  - any trigger: log TRIGGER, SIGTERM the wrapper (its cleanup ends the trainer; the trainer itself if the wrapper is
+#    dead or does not end it) and repeat until a check on the target finds the run gone: log "stop confirmed", exit 3.
+#    Not confirmed within GUARD_STOP_S (default 1800 s, e.g. the connection stays down): log "STOP NOT DELIVERED", exit 5
 #  - the trainer exiting normally: log "trainer exited samples=n", exit 0 (exit 4 if it took < 1 sample)
 # The commands run through GUARD_EXEC (default: ssh to the M5); tests set GUARD_EXEC=env to run locally.
 #   run_guard.sh <wrapper pid> <run dir (absolute on the target)> <ref json (absolute on the target) | ->
 set -uo pipefail
 WRAP="${1:?wrapper pid}"; RUNDIR="${2:?run dir}"; REF="${3:?ref json or -}"
-EXEC="${GUARD_EXEC:-ssh -o BatchMode=yes -o ConnectTimeout=10 m5-max-host-MacBook.local}"
+EXEC="${GUARD_EXEC:-ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 m5-max-host-MacBook.local}"
 PY="${GUARD_PY:-~/kforge-mlxtrainer/.venv/bin/python}"
 IV="${GUARD_INTERVAL:-30}"; ATTACH_S="${GUARD_ATTACH_S:-300}"
 SWAP_MB="${GUARD_SWAP_MB:-12288}"; FREE_GB="${GUARD_FREE_GB:-20}"; RSS_MB="${GUARD_RSS_MB:-0}"  # 0 = off
+STOP_S="${GUARD_STOP_S:-1800}"; TP=""
 say() { echo "$(date '+%F %T') $*"; }
-term() { $EXEC /bin/bash -s <<EOF >/dev/null 2>&1
-kill -TERM $WRAP 2>/dev/null || true
+# one stop attempt on the target; prints STOPPED once the trainer (the wrapper, if no trainer is known) is gone
+term() {
+  $EXEC /bin/bash -s <<EOF 2>/dev/null
+live() { kill -0 \$1 2>/dev/null || return 1; s="\$(ps -o stat= -p \$1 2>/dev/null)"; [ "\${s#Z}" = "\$s" ]; }  # no zombie
+trainer() { live $TP || return 1; case "\$(ps -o command= -p $TP 2>/dev/null)" in ''|*r0_train.py*) return 0 ;; esac; return 1; }
+run() { if [ -n "$TP" ]; then trainer; else live $WRAP; fi; }
+if live $WRAP; then kill -TERM $WRAP; elif run; then kill -TERM $TP; fi
+i=0
+while run; do
+  i=\$((i + 1))
+  # the wrapper's cleanup takes about 5 s, then it kills: a trainer still there after 10 s has no working wrapper
+  [ \$i = 10 ] && [ -n "$TP" ] && kill -KILL $TP 2>/dev/null
+  [ \$i -gt 20 ] && { echo ALIVE; exit 0; }
+  sleep 1
+done
+echo STOPPED
 EOF
+}
+stop_run() {
+  local t0 noted=0 now
+  t0=$(date +%s)
+  while :; do
+    if [ "$(term)" = STOPPED ]; then say "stop confirmed: the run is gone"; exit 3; fi
+    now=$(date +%s)
+    if [ $(( now - t0 )) -ge "$STOP_S" ]; then
+      say "ALERT: STOP NOT DELIVERED in ${STOP_S}s: the run (wrapper $WRAP, trainer ${TP:-?}) may still be going, UNGUARDED"
+      exit 5
+    fi
+    if [ $(( now - noted )) -ge 60 ]; then say "ALERT: stop not confirmed yet, retrying"; noted=$now; fi
+    sleep "${GUARD_STOP_RETRY_S:-10}"
+  done
 }
 # --- attach: the trainer is a descendant of the wrapper running r0_train.py
 resolve() {
@@ -42,7 +73,7 @@ done
 echo NONE
 EOF
 }
-t0=$(date +%s); TP=""
+t0=$(date +%s)
 while :; do
   r="$(resolve || echo ERR)"
   case "$r" in
@@ -52,7 +83,7 @@ while :; do
     *) TP="$r"; break ;;
   esac
   if [ $(( $(date +%s) - t0 )) -gt "$ATTACH_S" ]; then
-    say "ALERT: no trainer under wrapper $WRAP after ${ATTACH_S}s: STOP"; term; exit 3
+    say "ALERT: no trainer under wrapper $WRAP after ${ATTACH_S}s: STOP"; stop_run
   fi
   sleep 1
 done
@@ -97,10 +128,10 @@ EOF
   fi
   set -- $out
   if [ $# -ne 7 ] || [ "$1" = x ] || [ "$5" = x ]; then
-    say "ALERT: sample read failed ('$out'): STOP"; term; exit 3
+    say "ALERT: sample read failed ('$out'): STOP"; stop_run
   fi
   if [ $(( now - last )) -gt $(( 3 * IV + 5 )) ]; then
-    say "ALERT: sample gap $(( now - last ))s > 3x interval (detached): STOP"; term; exit 3
+    say "ALERT: sample gap $(( now - last ))s > 3x interval (detached): STOP"; stop_run
   fi
   last=$now; n=$((n + 1))
   rss="$1"; sw="$2"; pl="$3"; fr="$4"; step="$5"; ts="$6"; slow="$7"
@@ -112,6 +143,6 @@ EOF
   [ "$slow" = 1 ] && why="${why:+$why; }step $step took ${ts}s > the step-time limit"
   [ "$RSS_MB" -gt 0 ] && [ "$rss" -gt "$RSS_MB" ] 2>/dev/null && why="${why:+$why; }trainer rss ${rss}MB > ${RSS_MB}MB"
   if [ -n "$why" ]; then
-    term; say "TRIGGER: $why -> SIGTERM wrapper $WRAP"; exit 3
+    say "TRIGGER: $why -> SIGTERM wrapper $WRAP"; stop_run
   fi
 done

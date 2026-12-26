@@ -153,8 +153,8 @@ the M5 under `adoption/r0_launch.sh`, and are launched from the Studio by `tools
 | `tools/prefix/sync_entries.sh`, (main) `mini_move.py`, `check_frozen_coverage.py`, `delete_verified_entries.py` | Relay entries and verify sha against MANIFEST.sha256; coverage check | |
 | `tools/power.py` | `preflight` (refuse on battery, adapter < 60 W, battery < 20% unless fast-charging), `midrun` (stop at next checkpoint below 15% or on battery), `recharge_pause` (b20-full only: pause below 25% on AC, resume at 60% or after 6 h) | |
 | `tools/with_gpu_lock.sh` | Runs one job under the host gpu-lock (`~/experiments/sushi/scripts/gpu-lock.sh`). Owner is `train:mlxtrainer-<job>:<attempt>:<PID>`. The wrapper is the process-group leader. Breaks only dead `mlxtrainer-` holders. | `<job> -- <cmd>` |
-| `tools/launch_guarded.sh` | Studio side: holds a foreground ssh, runs r0_launch -> with_gpu_lock -> trainer, attaches `run_guard.sh` to the trainer pid and a remote memwatch. Exit 3 means the guard stopped it. | `<name> <guard-ref.json on M5> "<remote cmd>"`; set `LAUNCH_LOGDIR` |
-| `tools/run_guard.sh` | Finds the trainer pid by **`r0_train.py` in the command line**, samples RSS, swap, pressure, free disk and step time, and fails closed | `GUARD_*` env, ref json `step_time_limit_s` |
+| `tools/launch_guarded.sh` | Studio side: holds a foreground ssh, runs r0_launch -> with_gpu_lock -> trainer, attaches `run_guard.sh` to the trainer pid and a remote memwatch. Exit 3 means the guard stopped it; 5 means it tried and could not confirm the stop (the run may still be going, unguarded). | `<name> <guard-ref.json on M5> "<remote cmd>"`; set `LAUNCH_LOGDIR` |
+| `tools/run_guard.sh` | Finds the trainer pid by **`r0_train.py` in the command line**, samples RSS, swap, pressure, free disk and step time, and fails closed. A stop is repeated until the run is gone (`GUARD_STOP_S`, 30 min) | `GUARD_*` env, ref json `step_time_limit_s` |
 | `tools/sync_to_host.sh` | rsync a tree to a Mac and write BUILD_STAMP.json | `user@host [dir]` |
 | `tools/gpu_test.sh` | `pytest -m gpu` under the gpu-lock | pytest args |
 

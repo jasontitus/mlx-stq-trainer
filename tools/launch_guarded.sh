@@ -2,7 +2,8 @@
 # Studio side (PLAN_C1_DOSE GU1): launch ONE M5 run through the real chain - a held foreground ssh, remote HUP
 # ignored, adoption/r0_launch.sh -> tools/with_gpu_lock.sh -> the trainer - then attach tools/run_guard.sh to the
 # TRAINER pid (resolved under the wrapper) and a remote memwatch on that pid. Waits for the run; exit = the run's exit
-# code, or 3 if the guard stopped it. Fresh run dir only; never deletes.
+# code, or 3 if the guard stopped it, or 5 if the guard wanted to stop it but could not confirm that it did (the run
+# may still be going on the M5 without a guard: check by hand). Fresh run dir only; never deletes.
 #   launch_guarded.sh <name> <ref json abs path on the M5 | -> <remote cmd: "cd <tree> && ... r0_launch.sh <log> -- ...">
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -39,6 +40,7 @@ if [ -n "$gp" ]; then wait $gp; grc=$?; fi
 echo "$(date '+%F %T') $NAME: run exit $rc, guard exit $grc"
 tail -3 "$LOGDIR/guard-$NAME.out" 2>/dev/null
 [ "$grc" = 3 ] && exit 3
+[ "$grc" = 5 ] && exit 5
 [ "$grc" = 4 ] && exit 4
 [ "$grc" = 2 ] && [ "$rc" = 0 ] && exit 2
 exit $rc
