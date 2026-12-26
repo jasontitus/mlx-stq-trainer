@@ -10,9 +10,11 @@ Provides two drop-in acceleration paths for `exl3_mlx.block.Layer`:
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
+import shutil
 import struct
 import threading
 import time
@@ -21,7 +23,7 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
-from . import cpu_fastpath, metal_xray_kernels, stq
+from . import apple_silicon_profile, cpu_fastpath, metal_xray_kernels, stq
 from .gate import DeepSeekGate
 from .hc import HyperConnection
 
@@ -673,6 +675,11 @@ class DiskStreamedQMMBank(QMMExpertBank):
         p = Path(st_path)
         p.parent.mkdir(parents=True, exist_ok=True)
         (p.parent / ".metadata_never_index").touch()
+        # nobody chose the default directory, so it must not take the last room on the system disk
+        keep = apple_silicon_profile.DISK_FLOOR_GB * 1e9 if p.parent == Path(apple_silicon_profile.DISK_CACHE_DIR).expanduser() else 0
+        free = shutil.disk_usage(p.parent).free
+        if free < bank.nbytes() + keep:
+            raise OSError(errno.ENOSPC, f"{free / 1e9:.1f} GB free, {(bank.nbytes() + keep) / 1e9:.1f} GB needed", str(p.parent))
         tris = bank._active_tris()
         had = bank._active_had_scales()
         tensors: dict[str, mx.array] = {}
@@ -899,9 +906,12 @@ def get_or_build_stq_qmm_bank(W) -> QMMExpertBank | None:
         tc = int(os.environ.get("EXL3_QMM_TOKEN_CHUNK", "1024"))
         if use_disk_stream:
             st_p = disk_bank_path(disk_cache_dir, W, mode)
-            bank = DiskStreamedQMMBank.from_stq_layer(W, mode_name=mode, st_path=st_p, token_chunk=tc)
-            loc = f"mmap:{st_p}"
-        else:
+            try:
+                bank = DiskStreamedQMMBank.from_stq_layer(W, mode_name=mode, st_path=st_p, token_chunk=tc)
+                loc = f"mmap:{st_p}"
+            except (OSError, RuntimeError) as e:  # MLX raises RuntimeError when it cannot write (or read) a file
+                print(f"[qmm_moe] layer {layer_id} cannot be streamed from {st_p}: {e}; its experts stay in host RAM", flush=True)
+        if bank is None:
             bank = QMMExpertBank.from_stq_layer(W, mode_name=mode, pin_gpu=pin_gpu, token_chunk=tc)
             loc = "VRAM" if pin_gpu else "hostRAM"
         _QMM_BANKS[key] = bank

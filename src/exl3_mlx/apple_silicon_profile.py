@@ -18,7 +18,8 @@ from pathlib import Path
 
 # Default for EXL3_QMM_DISK_CACHE_DIR: 8 converted layers of about 5.3 GB each (h128_affine3)
 DISK_CACHE_DIR = "~/Library/Caches/exl3_mlx/qmm"
-DISK_CACHE_GB = 45.0
+DISK_CACHE_GB = 43.0
+DISK_FLOOR_GB = 25.0  # what stays free on that disk: tools/run_guard.sh stops a run below 20 GiB (21.5 GB)
 
 
 @dataclass(frozen=True)
@@ -88,11 +89,13 @@ def default_disk_cache_dir() -> Path | None:
     """The per-user cache directory for streamed expert banks, or None (with a note) if the disk has no room for them."""
     qdir = Path(DISK_CACHE_DIR).expanduser()
     parent = next(p for p in (qdir, *qdir.parents) if p.exists())
-    have = shutil.disk_usage(parent).free + sum(f.stat().st_size for f in qdir.glob("layer_*.safetensors"))
-    if have >= DISK_CACHE_GB * 1e9:
+    free = shutil.disk_usage(parent).free
+    done = sum(f.stat().st_size for f in qdir.glob("layer_*.safetensors"))  # another pack's, perhaps: from_bank looks again
+    if done + max(0.0, free - DISK_FLOOR_GB * 1e9) >= DISK_CACHE_GB * 1e9:
         return qdir
-    print(f"[accel] expert streaming is off: {qdir} needs about {DISK_CACHE_GB:.0f} GB, {have / 1e9:.0f} GB there; the "
-          "8 non-core layers stay in host RAM. Set EXL3_QMM_DISK_CACHE_DIR to a directory on another disk.", file=sys.stderr)
+    print(f"[accel] expert streaming is off: {qdir} needs about {DISK_CACHE_GB:.0f} GB and {DISK_FLOOR_GB:.0f} GB more "
+          f"must stay free; {free / 1e9:.0f} GB are. The 8 non-core layers stay in host RAM. Set EXL3_QMM_DISK_CACHE_DIR "
+          "to a directory on another disk.", file=sys.stderr)
     return None
 
 

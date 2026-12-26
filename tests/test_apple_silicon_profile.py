@@ -44,11 +44,15 @@ def test_no_streaming_where_it_is_not_needed_or_does_not_fit(mac, capsys, tmp_pa
     mac(0.0)  # not a Mac
     assert DIR not in asp.recommended_accel_env(total_moe_layers=20)
     assert capsys.readouterr().err == ""
-    mac(128.0, disk_free_gb=20)
+    mac(128.0, disk_free_gb=67)  # 43 for the files, and 25 stay free: run_guard.sh stops a run below 20 GiB
+    assert DIR not in asp.recommended_accel_env(total_moe_layers=20)
+    mac(128.0, disk_free_gb=69)
+    assert DIR in asp.recommended_accel_env(total_moe_layers=20)
+    mac(128.0, disk_free_gb=10)
     assert DIR not in asp.recommended_accel_env(total_moe_layers=20)
     assert "expert streaming is off" in capsys.readouterr().err
     cache = tmp_path / "Library/Caches/exl3_mlx/qmm"  # already converted: no more room is needed
     cache.mkdir(parents=True)
     with (cache / "layer_36_h128_affine3_0.safetensors").open("wb") as f:
-        f.truncate(30 * 10**9)
+        f.truncate(43 * 10**9)
     assert asp.recommended_accel_env(total_moe_layers=20)[DIR] == str(cache)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import struct
 from pathlib import Path
 
@@ -508,4 +509,45 @@ def test_disk_banks_of_two_packs_do_not_share_a_file(tmp_path, monkeypatch):
     (tmp_path / "a" / "model-layer-21.safetensors").write_bytes(b"y" * 65)  # the pack was quantized again
     _, wc = bank(tmp_path / "a", 3)
     assert built and not np.array_equal(wa, wc)
+    qmm_moe.clear_qmm_cache()
+
+
+class _TwoExperts:
+    """An STQ layer of two small experts for get_or_build_stq_qmm_bank."""
+    layer = 21
+
+    def __init__(self, pack):
+        pack.mkdir(exist_ok=True)
+        self.banks_path = str(pack / "model-layer-21.safetensors")
+        (pack / "model-layer-21.safetensors").write_bytes(b"x" * 64)
+        self.config = {"n_routed_experts": 2}
+
+    def expert(self, e):
+        rng = np.random.default_rng(e)
+        return tuple(block.STQ(mx.array(rng.normal(size=(128, 128)).astype(np.float16)), mx.ones((128,)), mx.ones((128,)))
+                     for _ in range(3))
+
+
+@pytest.mark.parametrize("why", ["full", "fills up", "floor", "elsewhere"])
+def test_a_layer_that_does_not_fit_on_the_disk_stays_in_ram(tmp_path, monkeypatch, capsys, why):
+    """The check at the start counts files of other packs as room, and the disk can fill up later: the run goes on. The
+    default directory also leaves the 20 GiB free below which tools/run_guard.sh stops a run."""
+    from types import SimpleNamespace
+    cache = tmp_path / ("other" if why == "elsewhere" else "Library/Caches/exl3_mlx/qmm")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for k, v in (("MOE", "h128_affine4"), ("ALL_LAYERS", "0"), ("OFFLOAD_NONCORE", "1"), ("DISK_CACHE_DIR", str(cache))):
+        monkeypatch.setenv(f"EXL3_QMM_{k}", v)
+    free = {"full": 1000, "fills up": 10**12, "floor": 22 * 10**9, "elsewhere": 22 * 10**9}[why]
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: SimpleNamespace(free=free))
+    if why == "fills up":
+        def save(path, tensors):
+            Path(path).write_bytes(b"half")
+            raise RuntimeError("[write] Unable to write 300095 bytes to file.")
+        monkeypatch.setattr(mx, "save_safetensors", save)
+    qmm_moe.clear_qmm_cache()
+    bank = qmm_moe.get_or_build_stq_qmm_bank(_TwoExperts(tmp_path / "pack"))
+    on_disk = isinstance(bank, qmm_moe.DiskStreamedQMMBank)
+    assert on_disk == (why == "elsewhere") and bank.n_exp == 2
+    assert ("stay in host RAM" in capsys.readouterr().out) != on_disk
+    assert len(list(cache.glob("*layer_*"))) + len(list(cache.glob(".layer_*"))) == on_disk
     qmm_moe.clear_qmm_cache()
