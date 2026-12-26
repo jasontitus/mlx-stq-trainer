@@ -136,6 +136,16 @@ def test_a_resumed_download_keeps_its_tier_and_needs_only_the_rest_of_the_space(
     assert rc == 1 and mac.calls() == [] and "unfinished download of" in out, out
 
 
+def test_the_printed_evaluation_command_uses_the_installed_weights(mac, tmp_path):
+    ssd = tmp_path / "My SSD" / "stq"
+    rc, out = mac.install(STQ_PACK_DIR=ssd, GETS="config.json model-layer-00.safetensors")
+    assert rc == 0, out
+    (cmd,) = [l for l in out.splitlines() if "./run_friend_eval 2" in l]
+    mac.stub("run_friend_eval", 'echo "eval sees: $STQ_PACK_DIR"', mac.home / ".dsv41-loop" / "dsv41-loop-friend-eval-kit")
+    p = subprocess.run([BASH, "-c", cmd], env=mac.env(), capture_output=True, text=True)
+    assert p.stdout == f"eval sees: {ssd}\n", p.stderr
+
+
 def test_both_scripts_tell_a_whole_pack_in_the_same_way():
     def text(f):
         s = (FRIEND / f).read_text()

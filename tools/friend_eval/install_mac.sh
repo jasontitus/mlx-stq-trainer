@@ -351,7 +351,7 @@ echo ""
 echo " Restart server anytime:"
 echo "   $LAUNCHER"
 echo " Run LiveCodeBench evaluation:"
-echo "   cd $KIT_ROOT && ./run_friend_eval 2 --suite smoke4"
+printf '   cd %q && STQ_PACK_DIR=%q ./run_friend_eval 2 --suite smoke4\n' "$KIT_ROOT" "$STQ_PACK"
 echo "========================================================================"
 
 if [ "${NO_SERVE:-0}" != "1" ]; then
