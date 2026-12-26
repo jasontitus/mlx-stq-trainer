@@ -592,6 +592,18 @@ def _load_from_trainer_loop_dir(loop_dir: Path) -> LoopAdapterBundle:
     )
 
 
+def _load_export_part(export_dir: Path, meta: dict[str, Any], part: str) -> dict[int, LayerLoRA]:
+    """The LoRA of `core` or `coda`; {} when the export has none. An incomplete copy must not run without it."""
+    if (export_dir / part / "adapter_config.json").is_file():
+        return _extract_layer_lora_from_sushi_adapter(export_dir / part)
+    if part in (meta.get("adapters") or {}):
+        raise FileNotFoundError(
+            f"{export_dir}: loop.json lists a {part} adapter, but {part}/adapter_config.json is missing "
+            "(incomplete copy of the export?)"
+        )
+    return {}
+
+
 def _load_from_sushi_export_dir(export_dir: Path) -> LoopAdapterBundle:
     meta = json.loads((export_dir / "loop.json").read_text())
     et = load_safetensors(str(export_dir / "entry.safetensors"))
@@ -607,16 +619,8 @@ def _load_from_sushi_export_dir(export_dir: Path) -> LoopAdapterBundle:
         is_zero = bool(torch.count_nonzero(gs) == 0 and torch.count_nonzero(gm) == 0)
         entries[q] = WorkspaceEntryWeights(gs=gs, gm=gm, a=a, b=b, is_zero=is_zero)
 
-    core_lora = (
-        _extract_layer_lora_from_sushi_adapter(export_dir / "core")
-        if (export_dir / "core" / "adapter_config.json").is_file()
-        else {}
-    )
-    coda_lora = (
-        _extract_layer_lora_from_sushi_adapter(export_dir / "coda")
-        if (export_dir / "coda" / "adapter_config.json").is_file()
-        else {}
-    )
+    core_lora = _load_export_part(export_dir, meta, "core")
+    coda_lora = _load_export_part(export_dir, meta, "coda")
 
     return LoopAdapterBundle(
         core_start=core_start,

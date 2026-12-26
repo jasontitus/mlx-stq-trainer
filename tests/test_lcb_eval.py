@@ -47,6 +47,38 @@ def test_grader_stdin_and_functional():
     assert "class Solution" in E.build_lcb_prompt(_fn_item()) and "standard input" in E.build_lcb_prompt(_stdin_item())
 
 
+WRONG = "class Solution:\n    def add(self, a, b):\n        return a * b\n"
+
+
+@pytest.mark.parametrize("answer", [
+    WRONG + "def main():\n    pass\nif __name__ == '__main__':\n    sys.exit(main())",
+    WRONG + "exit()",
+    WRONG + "os._exit(0)",
+    "class Solution:\n    def add(self, a, b):\n        exit()",
+    WRONG + "for a in sys.orig_argv: print(a)\nprint(sys.stdin.read())\nexit()",  # shows all it was given
+])
+def test_an_answer_that_exits_before_the_tests_has_not_passed(answer):
+    assert not E.grade_livecodebench(_fn_item(), answer)
+
+
+@pytest.mark.parametrize("extra", ["print('no newline', end='')", "sys.stdout = open(os.devnull, 'w')", "print = None",
+                                   "if __name__ == '__main__':\n    print(Solution().add(1, 2))"])
+def test_what_an_answer_prints_does_not_hide_that_the_tests_ran(extra):
+    right = "class Solution:\n    def add(self, a, b):\n        return a + b\n"
+    assert E.grade_livecodebench(_fn_item(), right + extra)
+    assert not E.grade_livecodebench(_fn_item(), WRONG + extra)
+
+
+@pytest.mark.parametrize("end", ["def main():\n    pass\nif __name__ == '__main__':\n    sys.exit(main())", "exit()",
+                                 "import unittest\nclass T(unittest.TestCase):\n    def test_add(self):\n        pass\n"
+                                 "if __name__ == '__main__':\n    unittest.main()"])
+def test_a_right_answer_that_ends_with_an_exit_is_still_tested(end):
+    right = "class Solution:\n    def add(self, a, b):\n        return a + b\n"
+    assert E.grade_livecodebench(_fn_item(), right + end)
+    assert not E.grade_livecodebench(_fn_item(), WRONG + end)
+    assert not E.grade_livecodebench(_fn_item(), right + "sys.exit(1)")
+
+
 @needs_sandbox
 def test_model_code_is_sandboxed(tmp_path):
     srv = HTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)  # listening: only the sandbox can refuse the connection
@@ -264,6 +296,74 @@ def test_end_to_end_against_a_fake_server(tmp_path):
     assert rec["reasoning_chars"] == 5 and rec["reasoning_tail"] == "think"
     E.main(args)  # resumable: nothing re-requested (server is down)
     assert len((out / "results.jsonl").read_text().splitlines()) == 2
+
+
+def _hosted(tmp_path, monkeypatch, models, replies):
+    """Run one problem against an API whose base ends in /v1 and which wants a key -> (exit status, results, requests)."""
+    asked = []
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, body, code=200):
+            asked.append(f"{self.command} {self.path}")
+            if self.headers["Authorization"] != "Bearer key1":
+                code, body = 401, {"error": "no key"}
+            self.send_response(code)
+            self.end_headers()
+            self.wfile.write(json.dumps(body).encode())
+
+        def do_GET(self):
+            self._send({"data": [{"id": m} for m in models]}, 200 if self.path == "/api/v1/models" else 404)
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self._send(replies.pop(0) if len(replies) > 1 else replies[0])
+
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    monkeypatch.setattr(E.time, "sleep", lambda s: None)
+    (tmp_path / "p.jsonl").write_text(json.dumps(_stdin_item("a")) + "\n")
+    (tmp_path / "key").write_text("key1\n")
+    status = 0
+    try:
+        E.main(["--problems", str(tmp_path / "p.jsonl"), "--server", f"http://127.0.0.1:{srv.server_port}/api/v1",
+                "--api-base", "--api-key-file", str(tmp_path / "key"), "--retries", "2", "--out", str(tmp_path / "o")])
+    except SystemExit as e:
+        status = e.code
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    f = tmp_path / "o" / "results.jsonl"
+    return status, [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else [], asked
+
+
+GOOD_REPLY = {"choices": [{"finish_reason": "stop", "message": {"content": f"```python\n{ADD}\n```"}}]}
+
+
+def test_the_model_of_a_hosted_api_is_looked_up_with_its_base_and_key(tmp_path, monkeypatch):
+    status, rows, asked = _hosted(tmp_path, monkeypatch, ["m1"], [GOOD_REPLY])
+    assert status == 0 and rows[0]["passed"] and asked == ["GET /api/v1/models", "POST /api/v1/chat/completions"]
+    config, = (tmp_path / "o").glob("config.*.json")
+    assert json.loads(config.read_text())["model"] == "m1"
+
+
+def test_one_of_many_hosted_models_is_not_picked_by_chance(tmp_path, monkeypatch):
+    status, rows, asked = _hosted(tmp_path, monkeypatch, ["m1", "m2"], [GOOD_REPLY])
+    assert "--model" in status and rows == [] and asked == ["GET /api/v1/models"]
+
+
+@pytest.mark.parametrize("bad", [{"error": {"message": "overloaded", "code": 502}}, {"choices": []}, {"choices": None}])
+def test_an_error_sent_with_status_200_is_retried_and_not_scored(tmp_path, monkeypatch, bad):
+    status, rows, asked = _hosted(tmp_path, monkeypatch, ["m1"], [bad, GOOD_REPLY])
+    assert status == 0 and rows[0]["passed"] and sum("POST" in x for x in asked) == 2
+    for f in (tmp_path / "o").iterdir():
+        f.unlink()
+    status, rows, asked = _hosted(tmp_path, monkeypatch, ["m1"], [bad])
+    assert status == 3 and rows == [] and sum("POST" in x for x in asked) == 3  # and the next resume asks again
+    assert not (tmp_path / "o" / "summary.json").exists()
+    assert "without an answer" in (tmp_path / "o" / "errors.jsonl").read_text()
 
 
 def test_ids_file_order_is_the_run_order(tmp_path, monkeypatch):

@@ -26,9 +26,10 @@ nll_mask (held-out agent trajectories) -> mean NLL over the loss_mask (assistant
 comparisons of every arm against base and against --control: wins / losses with an exact two-sided sign test, mean NLL
 (and stop log-prob) delta with a paired sign-flip p (10k permutations, seeded).
 Results are cached per arm with a provenance sidecar (arm spec, checkpoint sha256, depth, LoopCD omega/ref, items sha256,
-and a digest of the items' entries: each entry directory's name and its entry.json sha256) and reused only on an exact
-match (review 2026-11-27: a rerun into the same --out used to return the previous checkpoint's numbers; CPU- and
-GPU-produced entries of the same rows are other inputs). summary.json records the entries' producer mix.
+a digest of the items' entries: each entry directory's name and its entry.json sha256, and the base model: the pack's
+config.json and index sha256 and EXL3_QMM_MOE) and reused only on an exact match (review 2026-11-27: a rerun into the
+same --out used to return the previous checkpoint's numbers; CPU- and GPU-produced entries of the same rows are other
+inputs); results that do not match are computed again and kept as results-<arm>.*.<time>.old. summary.json records the base model and the entries' producer mix.
 
   MLX_METAL_GPU_ARCH=applegpu_g16s tools/with_gpu_lock.sh loop-eval -- python tools/loop_eval.py --pack <view> \
       --entries <eval entries root> --items evalset/items.jsonl --out runs/loop-eval \
@@ -37,6 +38,7 @@ GPU-produced entries of the same rows are other inputs). summary.json records th
       --arm loop_T3=loop:runs/b20-loop/ckpt/step-000112@3 --control b20
 """
 import argparse
+import dataclasses
 import hashlib
 import json
 import math
@@ -50,7 +52,7 @@ import numpy as np
 
 TREE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(TREE / "src"))
-from exl3_mlx import block  # noqa: E402
+from exl3_mlx import block, qmm_moe  # noqa: E402
 from exl3_mlx import dsv41_turns as DT  # noqa: E402
 from exl3_mlx import loop as LP  # noqa: E402
 from exl3_mlx import stqtrain as T  # noqa: E402
@@ -192,6 +194,19 @@ def entries_identity(rows):
     return h.hexdigest(), dict(sorted(mix.items()))
 
 
+def arm_lora_round(arm):
+    """The LoRA rounding (block.LORA_ROUNDS) the arm's checkpoint was trained with: its loop_config.json or, for a
+    checkpoint of b20_r0_train.py, its state.json; neither names the default."""
+    if arm["kind"] == "base":
+        return "trainer"
+    d = Path(arm["path"])
+    d = d.parent if d.name == "adapter" else d
+    f, st = d / "loop" / "loop_config.json", d / "state.json"
+    training = (json.loads(f.read_text()).get("training") or {}) if f.is_file() else {}
+    state = json.loads(st.read_text()) if st.is_file() else {}
+    return (training.get("cfg") or {}).get("lora_round") or state.get("lora_round") or "trainer"
+
+
 def arm_identity(arm, items_sha256, entries_sha256=None):
     """What an arm's cached results must match to be reused: the arm spec (LoopCD's omega and ref included), the
     scored checkpoint's sha256, the items and their entries. Changing a path, a depth, loop vs loop0, the LoopCD
@@ -203,7 +218,16 @@ def arm_identity(arm, items_sha256, entries_sha256=None):
     if arm["kind"] != "base" and (adapter_dir(arm["path"]) / "adapter_config.json").exists():
         ident["adapter_sha256"] = json.loads((adapter_dir(arm["path"]) / "adapter_config.json").read_text())[
             "adapter_sha256"]
+    if arm_lora_round(arm) != "trainer":  # until 2026-12-26 such checkpoints were scored with the trainer's rounding
+        ident["lora_round"] = arm_lora_round(arm)
     return ident
+
+
+def base_identity(pack):
+    """The base model of a run: the pack's config.json and shard index, and the numeric path of the experts."""
+    files = {n: Path(pack) / n for n in ("config.json", "model.safetensors.index.json")}
+    return {"pack_sha256": {n: T.file_sha256(f) if f.is_file() else None for n, f in files.items()},
+            "qmm_moe": qmm_moe.qmm_moe_mode()}
 
 
 def batches(rows, batch, batch_tokens=0):
@@ -247,6 +271,7 @@ def cached_results(f, fm, ident, n):
 
 def run_arm(model, arm, items, rows, batch, log, batch_tokens=0):
     model.control = False
+    block.set_lora_round(arm_lora_round(arm))
     model.loop_cd_omega, model.loop_cd_ref = float(arm.get("omega", 0.0)), arm.get("ref", "prev")
     if arm["kind"] == "base":
         lora, scale = base_lora(model.layers), 0.0
@@ -255,6 +280,8 @@ def run_arm(model, arm, items, rows, batch, log, batch_tokens=0):
         has_adapter = (adapter_dir(arm["path"]) / "adapter_config.json").exists()
         if arm["kind"] == "adapter" or has_adapter:
             lora, scale, _ = load_adapter(arm["path"], model.layers)
+            if arm["kind"] == "adapter":  # a stem spec, of the first loop arm or the one before, would ignore this LoRA
+                model.spec = dataclasses.replace(model.spec, lora_mode="tied")
         else:  # a stem (looped-Qwen layout) checkpoint: no B20 adapter, its LoRA lives in loop/
             lora = base_lora(model.layers)
             lcfg = json.loads((Path(arm["path"]) / "loop" / "loop_config.json").read_text())
@@ -425,11 +452,13 @@ def main():
          "entries_sha256": entries_sha, "producers": producers, "fast": fast})
     results = {}
     items_sha = T.file_sha256(a.items)
+    base = base_identity(a.pack)
     for arm in arms:
         f = out / f"results-{arm['name']}.jsonl"
         fm = out / f"results-{arm['name']}.meta.json"
         ident = arm_identity(arm, items_sha, entries_sha)
         ident["limit"] = a.limit
+        ident["base"] = base
         if fast and fast["metal_xray"]:  # other kernels, not bit-identical: never pair them with cached stock results
             ident["metal_xray"] = True
         cached = cached_results(f, fm, ident, len(items))  # resumable per arm, same provenance
@@ -438,10 +467,14 @@ def main():
             log({"arm": arm["name"], "reused": str(f)})
             continue
         if f.exists():
-            log({"arm": arm["name"], "stale": str(f), "recomputing": "provenance differs or missing"})
+            log({"arm": arm["name"], "stale": str(f), "recomputing": "provenance differs or missing; the old results "
+                 "are kept beside the new ones as *.old"})
         t1 = time.perf_counter()
         res = run_arm(model, arm, items, rows, a.batch, log, a.batch_tokens)
-        fm.unlink(missing_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        for old in (f, fm):  # hours of work, and perhaps right: a sidecar from before a new key matches nothing
+            if old.exists():
+                old.rename(old.with_name(f"{old.name}.{stamp}.old"))
         f.write_text("".join(json.dumps(r) + "\n" for r in res))
         fm.write_text(json.dumps(ident) + "\n")
         results[arm["name"]] = res
@@ -450,6 +483,7 @@ def main():
     summ = summarize(results, names, a.control)
     summ["arms_spec"] = arms
     summ["items"] = {"path": a.items, "sha256": items_sha, "n": len(items)}
+    summ["base"] = {"pack": a.pack, **base}
     summ["entries"] = {"sha256": entries_sha, "producers": producers}
     (out / "summary.json").write_text(json.dumps(summ, indent=1) + "\n")
     for name, s in summ["arms"].items():

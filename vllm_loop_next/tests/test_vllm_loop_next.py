@@ -1192,6 +1192,30 @@ def test_horizon_cond_zeroed_and_legacy_fallback(tmp_path: Path):
     assert torch.equal(gm_eff, et_leg["entry.p1.gm"])
 
 
+@pytest.mark.parametrize("missing", ["core", "coda"])
+def test_an_incomplete_copy_of_an_export_is_refused(tmp_path: Path, missing: str):
+    hc, D, r = 4, 32, 8
+    entry = {"gs": (hc, D), "gm": (hc, D), "a": (2 * D, r), "b": (r, D)}
+    save_safetensors({f"entry.p1.{k}": torch.ones(s) for k, s in entry.items()}, str(tmp_path / "entry.safetensors"))
+    layers = {"core": 28, "coda": 36}
+    for part, lid in layers.items():
+        (tmp_path / part).mkdir()
+        lora = {f"blocks.{lid}.attn.linears.wq_a.lora_{x}": torch.ones(s) for x, s in (("a", (D, 2)), ("b", (2, 6)))}
+        save_safetensors(lora, str(tmp_path / part / "adapter.safetensors"))
+        (tmp_path / part / "adapter_config.json").write_text(json.dumps({"adapter_layers": [lid], "targets": ["wq_a"]}))
+    meta = {"core": [28, 36], "passes": 2, "hidden": D, "hc_mult": hc, "entry_rank": r, "lora_rank": 2, "lora_scale": 2.0,
+            "adapters": {part: {"layers": [lid]} for part, lid in layers.items()}}
+    (tmp_path / "loop.json").write_text(json.dumps(meta))
+    bundle = load_loop_bundle(tmp_path)
+    assert list(bundle.core_lora) == [28] and list(bundle.coda_lora) == [36]
+    (tmp_path / missing / "adapter_config.json").unlink()
+    with pytest.raises(FileNotFoundError, match=f"lists a {missing} adapter"):
+        load_loop_bundle(tmp_path)
+    del meta["adapters"][missing]  # an export without this part
+    (tmp_path / "loop.json").write_text(json.dumps(meta))
+    assert getattr(load_loop_bundle(tmp_path), f"{missing}_lora") == {}
+
+
 def test_native_1214_v1_real_export_contract():
     """Verify exported `native_1214_v1` bundle contract when mounted or present on host."""
     cand = Path("/loop")

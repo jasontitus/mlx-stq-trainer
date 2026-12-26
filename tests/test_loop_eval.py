@@ -139,6 +139,37 @@ def test_main_fast_runs_and_xray_results_are_cached_apart(tmp_path, monkeypatch)
         LE.block.set_fast()
 
 
+def test_results_of_another_base_model_are_not_reused(tmp_path, monkeypatch):
+    entry = tmp_path / "e" / "x"
+    entry.mkdir(parents=True)
+    (entry / "entry.json").write_text(json.dumps({"key": {"tokens_hex": LE.T.tokens_hex([1, 2])}}))
+    (tmp_path / "items.jsonl").write_text(json.dumps({"id": "a", "task": "t", "kind": "nll", "input_ids": [1, 2, 3],
+                                                      "loss_start": 1}) + "\n")
+    for pack, index in (("stq", "1"), ("mxfp4", "2")):
+        (tmp_path / pack).mkdir()
+        (tmp_path / pack / "config.json").write_text("{}")
+        (tmp_path / pack / "model.safetensors.index.json").write_text(index)
+    monkeypatch.setattr(LE.LP, "LoopModel", lambda *a, **k: object())
+    ran = []
+    monkeypatch.setattr(LE, "run_arm", lambda *a, **k: ran.append(1) or [{"id": "a", "task": "t", "kind": "nll",
+                                                                         "nll": float(len(ran))}])
+    for pack, qmm, runs in (("stq", "", 1), ("stq", "", 1), ("mxfp4", "", 2), ("mxfp4", "affine4", 3),
+                            ("mxfp4", "affine4", 3)):
+        monkeypatch.setenv("EXL3_QMM_MOE", qmm)
+        monkeypatch.setattr(sys, "argv", ["loop_eval.py", "--pack", str(tmp_path / pack), "--entries", str(tmp_path / "e"),
+                                          "--items", str(tmp_path / "items.jsonl"), "--out", str(tmp_path / "o"),
+                                          "--arm", "base=base"])
+        LE.main()
+        summary = json.loads((tmp_path / "o" / "summary.json").read_text())
+        assert len(ran) == runs and summary["arms"]["base"]["t"]["nll"] == runs
+        assert summary["base"]["pack"] == str(tmp_path / pack) and summary["base"]["qmm_moe"] == qmm
+        if len(ran) == 1:
+            first = [(tmp_path / "o" / f"results-base.{x}").read_text() for x in ("jsonl", "meta.json")]
+        elif len(ran) == 2:  # replaced, not lost
+            assert [next((tmp_path / "o").glob(f"results-base.{x}.*.old")).read_text()
+                    for x in ("jsonl", "meta.json")] == first
+
+
 def test_parse_arm():
     assert LE.parse_arm("b=base") == {"name": "b", "kind": "base"}
     assert LE.parse_arm("l=loop:runs/x/ckpt/step-000112@3")["T"] == 3
@@ -174,6 +205,51 @@ def _stem_ckpt(tmp_path, passes=2):
 
 def _arm_scores(m, spec, items, rows):
     return LE.run_arm(m, LE.parse_arm(spec), items, rows, 2, lambda rec: None)
+
+
+def test_an_adapter_arm_beside_a_stem_loop_arm_is_scored_with_its_lora(tmp_path, monkeypatch):
+    m, d = _stem_ckpt(tmp_path)
+    tied = _model(core=(22, 24))  # the same weights, without a stem arm
+    lora = _all_lora(tied)
+    monkeypatch.setattr(LE, "load_adapter", lambda path, layers: (lora, 2.0, {}))
+    items = _items()
+    rows = [{"entry": 300 + k, "input_ids": it["input_ids"], "loss_start": it["loss_start"], "i": k}
+            for k, it in enumerate(items)]
+    want = _arm_scores(tied, "b20=adapter:x", items, rows)
+    assert want != _arm_scores(tied, "base=base", items, rows)
+    assert _arm_scores(m, "b20=adapter:x", items, rows) == want  # the model has the stem arm's spec
+    loop = _arm_scores(m, f"l=loop:{d}", items, rows)
+    assert _arm_scores(m, "b20=adapter:x", items, rows) == want  # and after a stem arm
+    assert _arm_scores(m, f"l=loop:{d}", items, rows) == loop
+
+
+def test_an_arm_is_scored_with_the_lora_rounding_it_was_trained_with(tmp_path):
+    m, d = _stem_ckpt(tmp_path)
+    items = _items()
+    rows = [{"entry": 300 + k, "input_ids": it["input_ids"], "loss_start": it["loss_start"], "i": k}
+            for k, it in enumerate(items)]
+    arm = LE.parse_arm(f"l=loop:{d}")
+    plain, ident = _arm_scores(m, f"l=loop:{d}", items, rows), LE.arm_identity(arm, "i")
+    f = d / "loop" / "loop_config.json"
+    cfg = json.loads(f.read_text())
+    try:
+        cfg["training"]["cfg"]["lora_round"] = "sushi"
+        f.write_text(json.dumps(cfg))
+        rounded = _arm_scores(m, f"l=loop:{d}", items, rows)
+        assert LE.block.LORA_ROUND == ["sushi"] and rounded != plain and LE.arm_identity(arm, "i") != ident
+        _arm_scores(m, "base=base", items, rows)
+        assert LE.block.LORA_ROUND == ["trainer"]
+        cfg["training"]["cfg"]["lora_round"] = ""  # a run without --lora-round
+        f.write_text(json.dumps(cfg))
+        assert _arm_scores(m, f"l=loop:{d}", items, rows) == plain and LE.arm_identity(arm, "i") == ident
+    finally:
+        LE.block.set_lora_round()
+    b20 = tmp_path / "step-000002"
+    (b20 / "adapter").mkdir(parents=True)
+    assert LE.arm_lora_round(LE.parse_arm(f"b=adapter:{b20}")) == "trainer"
+    (b20 / "state.json").write_text('{"lora_round": "sushi"}')
+    for path in (b20, b20 / "adapter"):
+        assert LE.arm_lora_round(LE.parse_arm(f"b=adapter:{path}")) == "sushi"
 
 
 def test_loopcd_arm_at_omega_0_is_the_loop_arm_bit_for_bit_and_moves_the_scores_above(tmp_path):

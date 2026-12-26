@@ -1,5 +1,6 @@
 """tools/friend_eval/run_friend_eval from start to end on stand-in machines (a Mac with sushi, a CUDA node with vLLM):
 the system tools, the servers, the grader and huggingface_hub are stubs. No model, no GPU, no download."""
+import json
 import os
 import shutil
 import signal
@@ -21,13 +22,25 @@ trap 'rm -f "$UP.$port"; echo "stopped server" >> "$CALLS"; exit 0' TERM
 printf '%b' "${SERVER_LOG:-}"
 touch "$UP.$port"
 while :; do sleep 0.1; done'''
-GRADER = '''import os, subprocess, sys, time
+GRADER = '''import json, os, pathlib, subprocess, sys, time
 a = dict(zip(sys.argv[1::2], sys.argv[2::2]))
 if "PROGRAM_PID" in os.environ:  # as run_untrusted starts the code it grades: in a session of its own
     p = subprocess.Popen(["sleep", "300"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     print(p.pid, file=open(os.environ["PROGRAM_PID"], "w"))
 print("grade", a["--arm"], file=open(os.environ["CALLS"], "a"))
 time.sleep(float(os.environ.get("GRADE_S", "0")))
+if "ANSWERS" in os.environ:  # as lcb_eval.py: keep the rows there are, 3 if a problem stays without an answer
+    f = pathlib.Path(a["--out"]) / "results.jsonl"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    done = [json.loads(x)["question_id"] for x in f.read_text().splitlines()] if f.exists() else []
+    ids = pathlib.Path(a["--ids"]).read_text().split()
+    with f.open("a") as out:
+        for q in ids:
+            if q in os.environ["ANSWERS"].split() and q not in done:
+                out.write(json.dumps({"question_id": q, "passed": True, "cap_hit": False,
+                                      "completion_tokens": 100, "wall_s": 1}) + "\\n")
+                done.append(q)
+    sys.exit(0 if set(ids) <= set(done) else 3)
 '''
 HUB = '''import os, pathlib, time
 def snapshot_download(repo_id, local_dir, max_workers):
@@ -154,6 +167,13 @@ def test_interrupted_downloads_go_on_at_the_next_run(mac, tmp_path):
     assert rc == 3 and mac.calls("hf") == want and f"unfinished download of {PACK_175}" in out, out
 
 
+# what the plugin makes of its environment, and the end of its "bound weights" line
+SETTINGS = """d="$DSV41_LOOP_DEPTH"; [ "${DSV41_LOOP_CONTROL_T1:-0}" = 0 ] || d=1
+at="device=cuda:0 (depth=$d zero=False cd_omega=$(printf %.3f "$DSV41_LOOP_CD_OMEGA") entries=1 core=16 coda=4 anchor_only=False)"
+echo "ablations ${DSV41_LOOP_CONTROL_T1:-0}${DSV41_LOOP_ANCHOR_ONLY:-0}${DSV41_LOOP_DISABLE_LORA:-0}" >> "$CALLS"
+"""
+
+
 @pytest.fixture
 def cuda(tmp_path):
     if subprocess.run([BASH, "-c", 'set -u; a=(); : "${a[@]}"'], capture_output=True).returncode:
@@ -161,9 +181,9 @@ def cuda(tmp_path):
     m = Machine(tmp_path)
     m.stub("nvidia-smi", "for i in 0 1 2 3; do echo $i; done")
     m.stub("ray", 'echo "0.0/${RAY_GPUS:-0}.0 GPU"; [ -n "${RAY_GPUS:-}" ]')
-    m.stub("vllm", f'[ "$2" != --help ] || exit 0\n{SERVER}')
+    m.stub("vllm", f'[ "$2" != --help ] || exit 0\n{SETTINGS}SERVER_LOG="${{SERVER_LOG//@/$at}}"\n{SERVER}')
     m.extra["HF_MODEL_DIR"] = tmp_path / "model"
-    m.extra["SERVER_LOG"] = "".join(f"dsv41_loop: bound weights on tp_rank={i} device=cuda:0\\n" for i in range(4))
+    m.extra["SERVER_LOG"] = "".join(f"dsv41_loop: bound weights on tp_rank={i}/4 @\\n" for i in range(4))
     return m
 
 
@@ -214,6 +234,58 @@ def test_parallel_cells_run_to_the_end(mac, tmp_path):
     assert rc == 0 and len(mac.calls("grade")) == len(mac.calls("stopped")) == 4, out
 
 
+@pytest.mark.parametrize("args", [(), ("--workers", "2"), ("--endpoint", "http://127.0.0.1:1"), "cuda"])
+def test_a_run_with_unanswered_problems_does_not_look_complete(request, tmp_path, args):
+    m = request.getfixturevalue("cuda" if args == "cuda" else "mac")
+    _pack(tmp_path / "model")
+    (m.kit / "bench_data" / "lcb60.txt").write_text("q1 q2 q3")
+    args, arms = ([], 2) if args == "cuda" else (args, 1 if "--endpoint" in args else 2)
+    env = dict(STQ_PACK_DIR=tmp_path / "model")
+    rc, out = m.run("2", "--suite", "lcb60", *args, ANSWERS="q1 q2", **env)
+    assert rc == 3 and "ALL REQUESTED EVALS COMPLETE" not in out, out
+    assert "INCOMPLETE:" in out and len(m.calls("grade")) == 2 * arms  # each was tried twice
+    board = (m.kit / "results" / "FRIEND_EVAL_SUMMARY.md").read_text()
+    assert board.count("`run_total` (`2/3`)") == arms, board
+    rc, out = m.run("2", "--suite", "lcb60", *args, ANSWERS="q1 q2 q3", **env)
+    assert rc == 0 and "ALL REQUESTED EVALS COMPLETE" in out, out
+    assert (m.kit / "results" / "FRIEND_EVAL_SUMMARY.md").read_text().count("`run_total` (`3/3`)") == arms
+
+
+@pytest.mark.parametrize("workers", ["1", "2"])
+def test_a_sushi_server_that_does_not_start_is_reported(mac, tmp_path, workers):
+    mac.stub("sushi", f'case "$*" in *loopcd*) exit 1 ;; esac\n{SERVER}', mac.kit / "bin" / "darwin-arm64" / "sushi")
+    rc, out = mac.run("2", "--workers", workers, STQ_PACK_DIR=_pack(tmp_path / "pack"))
+    assert rc == 3 and "INCOMPLETE: r5a-000300_T2_cd (" in out and len(mac.calls("grade")) == 1, out
+
+
+def _batch_speed(m, arm):
+    s = json.loads((m.kit / "results" / "FRIEND_EVAL_SUMMARY.json").read_text())["arms"][arm]["run_total"]
+    return s["batch_tok_per_s"]
+
+
+@pytest.mark.parametrize("which", ["mac", "cuda", "endpoint"])
+def test_batch_speed_counts_the_tokens_of_the_runs_it_times(request, tmp_path, which):
+    m = request.getfixturevalue("cuda" if which == "cuda" else "mac")
+    _pack(tmp_path / "model")
+    many = " ".join(f"q{i}" for i in range(20))
+    (m.kit / "bench_data" / "smoke4.txt").write_text(many)
+    (m.kit / "bench_data" / "lcb60.txt").write_text(many + " z")
+    args, arm = {"mac": (["2", "--cd", "off"], "r5a-000300_T2"), "cuda": (["2", "--cd", "off"], "fullres_r5a-000300_T2"),
+                 "endpoint": (["--endpoint", "http://127.0.0.1:1"], "endpoint")}[which]
+
+    def run(suite, grade_s):
+        rc, out = m.run(*args, "--suite", suite, ANSWERS=many + " z", GRADE_S=grade_s, STQ_PACK_DIR=tmp_path / "model")
+        assert rc == 0, out
+        return _batch_speed(m, arm)
+    meta = m.kit / "results" / arm / "batch_meta.json"
+    first = run("smoke4", 2)
+    assert 0 < first <= 1000  # 2000 tokens in 2 s and a bit
+    assert run("smoke4", 1) == first  # nothing new
+    assert 0 < run("lcb60", 2) < first  # 100 tokens more, and 2 s more
+    meta.write_text('{"batch_wall_s": 1, "effort": "high"}')  # an earlier version's: one of many runs, not known which
+    assert run("lcb60", 0) is None
+
+
 @pytest.mark.parametrize("sig,group,want", SIGNALS)
 def test_a_signal_ends_a_vllm_run(cuda, tmp_path, sig, group, want):
     _pack(tmp_path / "model")
@@ -232,14 +304,14 @@ def test_a_signal_ends_a_download(request, tmp_path, which, sig, group, want):
 
 
 # vLLM on a Ray cluster: like Ray's driver, folds lines that differ only in numbers unless RAY_DEDUP_LOGS=0
-RAY_LOG = """if [ "${RAY_DEDUP_LOGS:-1}" = 0 ]; then for i in ${RANKS:-0 1 2 3}; do echo "(RayWorkerWrapper pid=7$i) dsv41_loop: bound weights on tp_rank=$i device=cuda:0"; done
-else echo "(RayWorkerWrapper pid=70) dsv41_loop: bound weights on tp_rank=0 device=cuda:0"
-echo "(RayWorkerWrapper pid=71) dsv41_loop: bound weights on tp_rank=1 device=cuda:0 [repeated 3x across cluster]"; fi
+RAY_LOG = """if [ "${RAY_DEDUP_LOGS:-1}" = 0 ]; then for i in ${RANKS:-0 1 2 3}; do echo "(RayWorkerWrapper pid=7$i) dsv41_loop: bound weights on tp_rank=$i/4 $at"; done
+else echo "(RayWorkerWrapper pid=70) dsv41_loop: bound weights on tp_rank=0/4 $at"
+echo "(RayWorkerWrapper pid=71) dsv41_loop: bound weights on tp_rank=1/4 $at [repeated 3x across cluster]"; fi
 """
 
 
 def _on_ray(m):
-    m.stub("vllm", f'[ "$2" != --help ] || exit 0\n{RAY_LOG}{SERVER}')
+    m.stub("vllm", f'[ "$2" != --help ] || exit 0\n{SETTINGS}{RAY_LOG}{SERVER}')
     m.extra.update(SERVER_LOG="", RAY_GPUS="4")
 
 
@@ -250,6 +322,24 @@ def test_ranks_are_counted_on_a_ray_cluster(cuda, tmp_path):
     assert rc == 0 and "Verified all 4/4 TP ranks" in out and "--distributed-executor-backend ray" in cuda.calls("server")[0], out
     rc, out = cuda.run("2", "--cd", "off", RANKS="0 1 2 2")  # one rank twice is not two ranks
     assert rc == 6 and "saw 3 in" in out, out
+
+
+def test_ranks_with_another_depth_or_omega_do_not_count(cuda, tmp_path):
+    _pack(tmp_path / "model")
+    for depth, omega, ok in (("2", "0.300", True), ("1", "0.300", False), ("2", "0.000", False)):
+        log = "".join(f"dsv41_loop: bound weights on tp_rank={i}/4 device=cuda:0 (depth={depth} zero=False "
+                      f"cd_omega={omega} entries=1)\\n" for i in range(4))
+        rc, out = cuda.run("2", "--cd", "on", SERVER_LOG=log)
+        assert rc == (0 if ok else 6) and ("with depth=2 cd_omega=0.300, but saw 0 in" in out) != ok, out
+
+
+@pytest.mark.parametrize("which", ["cuda", "fullres"])
+def test_ablations_left_in_the_shell_do_not_reach_the_server(request, tmp_path, which):
+    m = request.getfixturevalue(which)
+    _pack(tmp_path / "model")
+    rc, out = m.run(*(["2", "--cd", "off"] if which == "cuda" else []), DSV41_LOOP_CONTROL_T1=1,
+                    DSV41_LOOP_ANCHOR_ONLY=1, DSV41_LOOP_DISABLE_LORA=1)
+    assert rc == 0 and set(m.calls("ablations")) == {"ablations 000"}, out
 
 
 FULLRES = SCRIPT.parent.parent.parent / "vllm_loop" / "scripts" / "run_vllm_fullres_eval.sh"
@@ -271,6 +361,34 @@ def fullres(cuda, tmp_path):
 def test_fullres_eval_runs_all_arms(fullres):
     rc, out = fullres.run()
     assert rc == 0 and len(fullres.calls("grade")) == len(fullres.calls("stopped")) == 4, out
+
+
+def test_fullres_batch_speed_counts_the_tokens_of_the_runs_it_times(fullres, tmp_path):
+    fullres.stub("python", f"exec {sys.executable} \"$@\"")
+    text = (fullres.kit / "run_friend_eval").read_text()
+    a = text.index("run_live_math_probe() {")
+    text = text[:a] + "run_live_math_probe() { :; }" + text[text.index("\nPY\n}", a) + 5:]
+    cuda_home = text.index("if ! { [ -x /usr/local/cuda/bin/nvcc ]")
+    text = text[:cuda_home] + text[text.index("EXTRA_VLLM_ARGS=()"):]  # needs the packages of the pod
+    second = text.index("run_arm \"${CK_LABEL}_loop2_cd\"")
+    text = text[:second] + text[text.index("\nstop_server\n", second):]  # one arm will do
+    (fullres.kit / "run_friend_eval").write_text(text)
+    many = [f"q{i}" for i in range(20)]
+    ids = tmp_path / "w" / "bundle" / "lcb_all33.txt"
+
+    def run(problems, grade_s):
+        ids.write_text(" ".join(problems))
+        rc, out = fullres.run(ANSWERS=" ".join(problems), GRADE_S=grade_s)
+        assert rc == 0, out
+        f = tmp_path / "w" / "results" / "ckpt_r4bp200_loop2" / "subsets_summary.json"
+        return json.loads(f.read_text())["_batch_metrics"]
+    first = run(many, 2)
+    assert 0 < first["effective_batch_tok_per_s"] <= 1000
+    again = run(many, 1)  # nothing new
+    assert again["effective_batch_tok_per_s"] == first["effective_batch_tok_per_s"] and again["batch_tokens"] == 2000
+    more = run([*many, "z"], 2)
+    assert more["batch_tokens"] == more["total_completion_tokens"] == 2100
+    assert more["batch_wall_s"] >= first["batch_wall_s"] + 2
 
 
 @pytest.mark.parametrize("sig,group,want", SIGNALS)

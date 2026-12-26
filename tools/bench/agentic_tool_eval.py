@@ -12,7 +12,9 @@ refuses to start, unless --allow-unsandboxed.
 
 The model is asked in thinking mode with an explicit --effort. Until 2026-12 the request sent only {"thinking": true},
 which DeepSeek-V4.1's chat template ignores, so those runs were in chat mode: their summaries say
-"agentic16_multistep_repo_debug", without `prompt_mode`, and must not be compared with these.
+"agentic16_multistep_repo_debug", without `prompt_mode`, and must not be compared with these. Until 2026-12-26 a
+workspace whose code exited with status 0 on import also passed both tests, and the model could edit test_public.py, by
+which it was then graded: older scores can be off by such tasks.
 
 Records Pass@1, mean/median completion tokens, mean turns, tool-call parse validity rate, wall-clock time, and tok/s.
 Includes `--self-test` to verify all 16 tasks fail unpatched (0/16) and pass under reference gold fixes (16/16).
@@ -34,7 +36,7 @@ import urllib.request
 from typing import Any
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from lcb_eval import require_sandbox, run_untrusted  # noqa: E402
+from lcb_eval import reached_end, require_sandbox, run_untrusted, with_end_marker  # noqa: E402
 
 SYSTEM_PROMPT = """You are an autonomous software engineering agent fixing bugs in a Python codebase.
 You MUST interact with the workspace exclusively by emitting a single JSON tool call inside a ```tool_call ... ``` fenced block at the end of your response.
@@ -2103,18 +2105,25 @@ TASKS: list[dict[str, Any]] = [
 ]
 
 
-def _run_edited_code(argv: list[str], cwd: pathlib.Path) -> tuple[bool, str]:
-    """(exit 0, output). Code that hangs has failed: its timeout must not escape and end the whole run."""
+def _run_edited_code(test: str, cwd: pathlib.Path, *args: str) -> tuple[bool, str]:
+    """(the test program ran to its end and exited with 0, output). Edited code that exits with 0 on import must not
+    count as a passed test. Code that hangs has failed: its timeout must not escape and end the whole run."""
+    test, mark = with_end_marker(test)
     try:
-        proc = run_untrusted(argv, work=cwd, capture_output=True, text=True, errors="replace", timeout=TEST_TIMEOUT_S)
+        proc = run_untrusted([sys.executable, "-c", test, *args], work=cwd, capture_output=True, text=True,
+                             errors="replace", timeout=TEST_TIMEOUT_S)
     except subprocess.TimeoutExpired:
         return False, f"timeout: still running after {TEST_TIMEOUT_S} s"
-    return proc.returncode == 0, (proc.stdout + proc.stderr).strip()
+    ok = reached_end(proc, mark)
+    out = "".join(ln for ln in proc.stdout.splitlines(keepends=True) if ln.strip() != mark)
+    if proc.returncode == 0 and not ok:
+        out += "\nthe program exited before the end of the tests\n"
+    return ok, (out + proc.stderr).strip()
 
 
 def _run_pytest_quiet(cwd: pathlib.Path, target: str) -> tuple[bool, str]:
     ok, out = _run_edited_code(
-        [sys.executable, "-c", (
+        (
             "import importlib.util, pathlib, sys, traceback\n"
             "p = pathlib.Path(sys.argv[1])\n"
             "spec = importlib.util.spec_from_file_location('tmod', p)\n"
@@ -2126,14 +2135,14 @@ def _run_pytest_quiet(cwd: pathlib.Path, target: str) -> tuple[bool, str]:
             "    if k.startswith('test_') and callable(getattr(m, k)):\n"
             "        getattr(m, k)(); ran += 1\n"
             "print(f'OK ({ran} tests passed)')\n"
-        ), str(cwd / target)],
-        cwd,
+        ),
+        cwd, str(cwd / target),
     )
     return ok, out[-3000:]
 
 
 def _grade_hidden(cwd: pathlib.Path, hidden_code: str) -> tuple[bool, str]:
-    ok, out = _run_edited_code([sys.executable, "-c", hidden_code], cwd)
+    ok, out = _run_edited_code(hidden_code, cwd)
     return ok, out[-2000:]
 
 
@@ -2188,6 +2197,8 @@ def _exec_tool(root: pathlib.Path, call: dict[str, Any]) -> tuple[str, bool]:
             return ("\n".join(hits[:80]) or "(no matches)"), False
         if t == "edit_file":
             p = _safe_rel(root, str(call["path"]))
+            if p == root.resolve() / "test_public.py":
+                return "ERROR: test_public.py is the given test and cannot be edited; fix the code it tests", False
             src = p.read_text()
             old, new = str(call["old"]), str(call["new"])
             if old not in src:
@@ -2300,7 +2311,12 @@ def run_one_task(task: dict[str, Any], server: str, model: str, max_turns: int, 
                     "completion_tokens": comp_tokens, "cap_hits": cap_hits,
                     "wall_s": round(time.perf_counter() - t0, 2), "error": err_msg,
                     "hidden_log": ""}
-        pub_ok, _ = _run_pytest_quiet(root, "test_public.py")
+        # the test as given: the workspace's copy could have been changed by the code under test. A new name, because
+        # that code may also have put a link or a directory in the place of the old one.
+        with tempfile.NamedTemporaryFile("w", dir=root, prefix="given_", suffix=".py") as given:
+            given.write(task["files"]["test_public.py"])
+            given.flush()
+            pub_ok, _ = _run_pytest_quiet(root, pathlib.Path(given.name).name)
         hid_ok, hid_log = _grade_hidden(root, task["hidden_test"])
         passed = bool(pub_ok and hid_ok)
         wall_s = time.perf_counter() - t0

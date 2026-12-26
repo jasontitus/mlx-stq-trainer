@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -95,6 +96,39 @@ def test_context_overflow_is_an_outcome_and_a_dead_server_stops_the_run():
         _model(url, retries=0, request_timeout=30)._post({"messages": []})
 
 
+def test_an_error_sent_with_status_200_is_a_request_failure(monkeypatch):
+    replies = []
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(replies.pop(0)).encode())
+
+    monkeypatch.setattr(S.time, "sleep", lambda s: None)
+    srv = _serve(H)
+    post = _model(f"http://127.0.0.1:{srv.server_port}", retries=1, request_timeout=30)._post
+    bad, good = {"error": {"message": "overloaded"}}, {"choices": [{"message": {"content": "x"}}]}
+    replies[:] = [bad, good]
+    assert post({"messages": []}) == good
+    replies[:] = [bad, {"choices": []}]
+    with pytest.raises(S.ServerDown, match="without an answer"):
+        post({"messages": []})
+    for slow in ("The upstream provider took too long to respond", "Request is taking too long"):
+        replies[:] = [{"error": {"message": slow}}, good]  # a timeout, not a prompt that does not fit
+        assert post({"messages": []}) == good
+    for full in ("This model's maximum context length is 65536 tokens", "Prompt is too long", "input too long"):
+        replies[:] = [{"error": {"message": full}}]
+        with pytest.raises(S.ContextOverflow):
+            post({"messages": []})
+    srv.shutdown()
+    srv.server_close()
+
+
 def test_summary_counts_resolved_over_the_valid_set():
     rows = [{"instance_id": f"i{k}", "repo": "django/django" if k < 3 else "sphinx-doc/sphinx", "arm": "base",
              "exit_status": "Submitted", "steps": 10, "patch_chars": 5, "prompt_tokens": 100, "completion_tokens": 50,
@@ -107,6 +141,86 @@ def test_summary_counts_resolved_over_the_valid_set():
     assert s["resolved"] == 2 and s["resolved_rate"] == 0.4 and s["resolved_rate_attempted"] == 0.5
     assert s["empty_patch"] == 1 and s["grade_errors"] == 0 and s["max_peak_prompt_tokens"] == 43
     assert s["by_repo"]["django/django"] == {"n": 3, "resolved": 1, "rate": 1 / 3}
+
+
+@pytest.fixture
+def harness(tmp_path, monkeypatch):
+    """swebench 4.1.0's run_instance as far as eval_patch sees it: an existing report is the answer, whatever the patch;
+    else the patch is written to patch.diff and tried ('good' in it resolves)."""
+    ran = []
+
+    def run_instance(spec, pred, rm_image, force_rebuild, client, run_id, timeout):
+        d = Path("logs") / run_id / pred["model_name_or_path"] / spec.instance_id
+        if (d / "report.json").exists():
+            return
+        d.mkdir(parents=True, exist_ok=True)
+        ran.append(pred["model_patch"])
+        (d / "patch.diff").write_text(pred["model_patch"])
+        (d / "run_instance.log").write_text("Test runtime: 12.50 seconds")
+        (d / "report.json").write_text(json.dumps({spec.instance_id: {"resolved": "good" in pred["model_patch"]}}))
+
+    for name, attrs in {"swebench": {}, "swebench.harness": {},
+                        "swebench.harness.constants": {"RUN_EVALUATION_LOG_DIR": Path("logs")},
+                        "swebench.harness.run_evaluation": {"run_instance": run_instance}}.items():
+        mod = types.ModuleType(name)
+        vars(mod).update(attrs)
+        monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.chdir(tmp_path)
+    images = {"img": "sha256:1"}
+    client = types.SimpleNamespace(images=types.SimpleNamespace(get=lambda k: types.SimpleNamespace(id=images[k])))
+    spec = types.SimpleNamespace(instance_id="i1", instance_image_key="img")
+    return types.SimpleNamespace(ran=ran, images=images, logs=tmp_path / "logs" / "r" / "arm",
+                                 grade=lambda patch: S.eval_patch(spec, patch, "arm", "r", client))
+
+
+def test_a_changed_patch_is_graded_and_not_given_the_old_verdict(harness):
+    assert harness.grade("good\n")["resolved"]
+    again = harness.grade("good\n")  # a resume: from the report
+    assert again["resolved"] and again["wall_s"] is None and harness.ran == ["good\n"]
+    r = harness.grade("bad\n")
+    assert r["completed"] and not r["resolved"] and r["wall_s"] is not None and harness.ran == ["good\n", "bad\n"]
+    kept, = harness.logs.glob("i1.stale-*")  # the old logs are not lost
+    assert (kept / "patch.diff").read_text() == "good\n" and (kept / "report.json").exists()
+
+
+def test_a_report_of_a_rebuilt_image_is_not_reused(harness):
+    harness.grade("good\n")
+    harness.images["img"] = "sha256:2"
+    harness.grade("good\n")
+    assert len(harness.ran) == 2
+    harness.grade("good\n")
+    del harness.images["img"]  # the image is gone, the verdict on this patch stays
+    assert harness.grade("good\n")["resolved"] and len(harness.ran) == 2
+
+
+def test_an_older_report_without_an_image_id_counts_for_its_own_patch(harness):
+    harness.grade("good\n")
+    (harness.logs / "i1" / "image_id.txt").unlink()
+    assert harness.grade("good\n")["resolved"] and len(harness.ran) == 1
+    assert not harness.grade("bad\n")["resolved"] and len(harness.ran) == 2
+
+
+def test_grade_reads_relative_ids_and_dataset_from_where_it_was_started(tmp_path, monkeypatch):
+    docker = types.ModuleType("docker")
+    docker.from_env = lambda **k: None
+    monkeypatch.setitem(sys.modules, "docker", docker)
+    monkeypatch.setattr(S, "_renice", lambda *a: None)
+    monkeypatch.setattr(S, "check_pins", lambda: None)
+    monkeypatch.setattr(S, "wait_for_memory", lambda *a: None)
+    monkeypatch.setattr(S, "arm64_spec", lambda inst: inst)
+    monkeypatch.setattr(S, "eval_patch", lambda *a: {"completed": True, "resolved": True})
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "data.jsonl").write_text('{"instance_id": "i1"}\n')
+    (tmp_path / "ids.txt").write_text("i1\ni2\ni3\ni4\n")
+    (tmp_path / "o").mkdir()
+    (tmp_path / "o" / "results.jsonl").write_text(json.dumps(
+        {"instance_id": "i1", "repo": "r", "arm": "base", "exit_status": "Submitted", "patch": "x"}) + "\n")
+    S.main(["grade", "--out", "o", "--dataset", "data.jsonl", "--ids", "ids.txt"])
+    summary = json.loads((tmp_path / "o" / "summary.json").read_text())
+    assert (summary["n"], summary["n_ids"], summary["resolved_rate"]) == (1, 4, 0.25)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit, match="no such --ids file"):
+        S.main(["grade", "--out", "o", "--dataset", "data.jsonl", "--ids", "missing.txt"])
 
 
 # ---- end to end ------------------------------------------------------------------------------------------------------

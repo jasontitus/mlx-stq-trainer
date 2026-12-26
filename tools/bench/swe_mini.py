@@ -313,6 +313,30 @@ def cmd_build(a):
 
 
 # ---- grading (official harness, arm64 specs) -------------------------------------------------------------------------
+def _image_id(client, key):
+    try:
+        return client.images.get(key).id
+    except Exception:  # noqa: BLE001 - no such image, or no docker: a report that is there stays usable
+        return None
+
+
+def _set_stale_report_aside(log_dir: Path, patch: str, image: str | None) -> bool:
+    """swebench returns an existing report.json whatever patch it is asked about. True when the one in log_dir answers
+    for this patch on this image; one that does not is moved aside with its logs, so that the patch is really run.
+    Reports from before 2026-12-26 do not name their image: for those only the patch is compared."""
+    if not (log_dir / "report.json").exists():
+        return False
+    ran, on = log_dir / "patch.diff", log_dir / "image_id.txt"  # swebench writes the first, eval_patch the second
+    same_patch = ran.exists() and ran.read_bytes() == patch.encode(errors="surrogatepass")
+    if same_patch and (image is None or not on.exists() or on.read_text() == image):
+        return True
+    aside = log_dir.with_name(f"{log_dir.name}.stale-{time.strftime('%Y%m%d-%H%M%S')}")
+    log_dir.rename(aside)
+    print(f"{log_dir.name}: the report there is of another {'image' if same_patch else 'patch'}; grading again "
+          f"(old logs: {aside})", flush=True)
+    return False
+
+
 def eval_patch(spec, patch, model_name, run_id, client, timeout=1800):
     """swebench run_instance on one prediction; returns the report fields we use. Never removes images.
 
@@ -320,8 +344,9 @@ def eval_patch(spec, patch, model_name, run_id, client, timeout=1800):
     from swebench.harness.constants import RUN_EVALUATION_LOG_DIR
     from swebench.harness.run_evaluation import run_instance
     iid = spec.instance_id
-    log_dir = RUN_EVALUATION_LOG_DIR / run_id / model_name.replace("/", "__") / iid
-    cached = (log_dir / "report.json").exists()
+    log_dir = Path(RUN_EVALUATION_LOG_DIR / run_id / model_name.replace("/", "__") / iid)
+    image = _image_id(client, spec.instance_image_key)
+    cached = _set_stale_report_aside(log_dir, patch, image)
     t = time.perf_counter()
     run_instance(spec, {"instance_id": iid, "model_name_or_path": model_name, "model_patch": patch}, False, False,
                  client, run_id, timeout)
@@ -334,6 +359,8 @@ def eval_patch(spec, patch, model_name, run_id, client, timeout=1800):
         out["test_s"] = round(float(m.group(1).replace("_", "")), 1)
     rep_f = Path(log_dir) / "report.json"
     if rep_f.exists():
+        if not cached and image:
+            (log_dir / "image_id.txt").write_text(image)
         rep = json.loads(rep_f.read_text())[iid]
         ts = rep.get("tests_status") or {}
         out.update(completed=True, resolved=bool(rep.get("resolved")), applied=rep.get("patch_successfully_applied"),
@@ -448,6 +475,11 @@ class ContextOverflow(RuntimeError):
     """The server refused the prompt as longer than its context: the instance ends there (recorded)."""
 
 
+# not "the upstream took too long to respond": that is a request to repeat
+TOO_LONG_RE = re.compile(r"context length|maximum context|context_length|exceeds the \d+-token context|"
+                         r"(?<!took )(?<!takes )(?<!taking )(?<!waited )(?<!running )too long", re.I)
+
+
 def api_messages(messages: list[dict]) -> list[dict]:
     """What goes back to the server: role + content only. reasoning_content, extra, tool fields never do."""
     return [{"role": m["role"], "content": m.get("content") or ""} for m in messages if m.get("role") != "exit"]
@@ -493,11 +525,17 @@ class SushiTextModel:
                                          headers={"Content-Type": "application/json"})
             try:
                 with urllib.request.urlopen(req, timeout=self.request_timeout) as r:
-                    return json.loads(r.read())
+                    resp = json.loads(r.read())
+                if isinstance(resp, dict) and resp.get("choices"):
+                    return resp
+                last = f"HTTP 200 without an answer: {json.dumps(resp)[:2000]}"  # some gateways send errors this way
+                if isinstance(resp, dict) and resp.get("error") and TOO_LONG_RE.search(last):
+                    raise ContextOverflow(last)
+            except ContextOverflow:
+                raise
             except urllib.error.HTTPError as e:
                 body = e.read().decode(errors="replace")[:2000]
-                if e.code == 400 and re.search(r"context length|maximum context|context_length|exceeds the \d+-token "
-                                               r"context|too long", body, re.I):
+                if e.code == 400 and TOO_LONG_RE.search(body):
                     raise ContextOverflow(body) from e
                 last = f"HTTP {e.code}: {body}"
                 if e.code < 500 and e.code not in (408, 429):
@@ -513,7 +551,7 @@ class SushiTextModel:
         t = time.perf_counter()
         resp = self._post(payload)
         wall = time.perf_counter() - t
-        choice = (resp.get("choices") or [{}])[0]
+        choice = resp["choices"][0]
         msg = choice.get("message") or {}
         content = msg.get("content") or ""
         usage = resp.get("usage") or {}
@@ -677,6 +715,8 @@ def cmd_run(a):
 def cmd_grade(a):
     """Grade results.jsonl with the swebench harness (arm64 images, logs under <out>/logs) and write summary.json."""
     import docker
+    if a.ids and a.ids != str(VALID_IDS) and not Path(a.ids).exists():  # the rate would be over the finished rows only
+        raise SystemExit(f"no such --ids file: {a.ids}")
     out = Path(a.out).resolve()
     os.chdir(out)
     results = [json.loads(x) for x in (out / "results.jsonl").read_text().splitlines()]
@@ -778,6 +818,9 @@ def main(argv=None):
             r.add_argument("--request-timeout", type=float, default=7200)
             r.add_argument("--no-grade", action="store_true")
     a = ap.parse_args(argv)
+    for k in ("dataset", "ids"):  # build, validate and grade change the directory before they read these
+        if getattr(a, k):
+            setattr(a, k, os.path.abspath(getattr(a, k)))
     _renice()
     _quiet_env()
     if a.cmd != "run":

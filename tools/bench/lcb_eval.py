@@ -3,8 +3,9 @@
 
 The prompt, code extraction, test decoding and grading are the looped-Qwen grader's
 (~/experiments/loopedqwen/scripts/eval_public_coding.py: build_lcb_prompt, extract_code, decode_lcb_tests,
-grade_livecodebench), copied unchanged except that every candidate program runs in a sandbox, because the code under
-test is model output: sandbox-exec on macOS (no network, writes only to the temp dirs), bubblewrap (`bwrap`) on Linux
+grade_livecodebench), copied unchanged except that a functional answer passes only if its program got past the last
+test case (an answer that exits early with status 0 passed until 2026-12: scores from before can be higher; --regrade
+shows by how much; one whose own code ends with such an exit is still tested), and that every candidate program runs in a sandbox, because the code under test is model output: sandbox-exec on macOS (no network, writes only to the temp dirs), bubblewrap (`bwrap`) on Linux
 (no network, a private /tmp, and only the system libraries and this Python visible). It never inherits the operator's
 environment (API keys, HF_TOKEN). Without a working sandbox the tool stops before it sends or grades anything, unless
 --allow-unsandboxed (or LCB_ALLOW_UNSANDBOXED=1) says otherwise. This file stays self-contained: the pod scripts copy it
@@ -31,6 +32,7 @@ import os
 import pickle
 import random
 import re
+import secrets
 import site
 import subprocess
 import sys
@@ -197,6 +199,29 @@ def run_untrusted(argv, *, read=(), work=None, **kw):
     return subprocess.run(_sandbox_argv(kind, argv, read, work), env=_clean_env(), start_new_session=True, **kw)
 
 
+def with_end_marker(source):
+    """(source with a last step that prints a random marker, the marker). Exit status 0 alone does not say that the
+    tests after an answer ran: `if __name__ == "__main__": sys.exit(main())` in the answer ends the program before
+    them. The marker is written past print and sys.stdout, which the answer may have replaced; the source spells it
+    backwards, so that a program which only shows its own text does not show the marker."""
+    mark = secrets.token_hex(16)
+    return f"{source}\n__import__('os').write(1, b'\\n' + b'{mark[::-1]}'[::-1] + b'\\n')\n", mark
+
+
+def past_clean_exit(source):
+    """Source that runs `source` as the program's own code and goes on when that ends the program with status 0
+    (sys.exit(main()) or unittest.main() at the end of a right answer): the tests behind it decide, not the exit."""
+    return ("try:\n"
+            f"    exec(compile({source!r}, '<answer>', 'exec'), globals())\n"
+            "except SystemExit as _e:\n"
+            "    if _e.code not in (None, 0): raise\n")
+
+
+def reached_end(proc, mark):
+    """Did the program of with_end_marker run through, tests included, and exit with 0?"""
+    return proc.returncode == 0 and mark in proc.stdout.splitlines()
+
+
 def _start_cost():
     """Seconds bubblewrap needs to start and stop a program right now, for the grader to add to its limits: a problem
     with 60 cases starts it 60 times. The shortest of three, so that a hiccup does not make the limits generous.
@@ -319,7 +344,7 @@ def grade_livecodebench(item: dict, code: Optional[str], timeout_s: float = 12.0
         fn_name = meta.get("func_name")
         if not fn_name:
             return False
-        runner = (LCB_IMPORTS + code + "\n\n" + "import json as _json, math as _math, sys as _sys\n"
+        runner = (past_clean_exit(LCB_IMPORTS + code + "\n") + "import io as _io, json as _json, math as _math\n"
                   + "def _eq(g, e):\n"
                   + "    if isinstance(g, tuple): g = list(g)\n"
                   + "    if isinstance(e, float) and isinstance(g, (int, float)) and not isinstance(g, bool):\n"
@@ -327,17 +352,18 @@ def grade_livecodebench(item: dict, code: Optional[str], timeout_s: float = 12.0
                   + "    if isinstance(e, list) and isinstance(g, list) and len(e) == len(g):\n"
                   + "        return all(_eq(x, y) for x, y in zip(g, e))\n"
                   + "    return type(g) is type(e) and g == e if isinstance(e, bool) else g == e\n"
-                  + "_cases = _json.loads(_sys.stdin.read())\n"
+                  + "_cases = _json.loads(_io.open(0, encoding='utf-8').read())\n"  # exit() has closed sys.stdin
                   + "_sol = Solution() if 'Solution' in globals() else None\n"
                   + f"_fn = getattr(_sol, {fn_name!r}, globals().get({fn_name!r}))\n"
                   + "assert _fn is not None\n" + "for _tc in _cases:\n"
                   + "    _args = [_json.loads(_l) for _l in _tc['input'].splitlines() if _l.strip()]\n"
                   + "    _exp = _json.loads(_tc['output'])\n" + "    _got = _fn(*_args)\n"
                   + "    assert _eq(_got, _exp), f'{_got!r} != {_exp!r}'\n")
+        runner, mark = with_end_marker(runner)
         try:
             proc = run_untrusted([sys.executable, "-c", runner], input=json.dumps(tests), capture_output=True,
                                  text=True, timeout=timeout_s + start)
-            return proc.returncode == 0
+            return reached_end(proc, mark)
         except Exception:
             return False
     with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
@@ -408,12 +434,20 @@ def chat(server, model, prompt, a):
                                  server.rstrip("/") + "/v1/chat/completions", data=json.dumps(payload).encode(),
                                  headers=_auth_headers(a))
     with urllib.request.urlopen(req, timeout=a.request_timeout) as r:
-        return json.loads(r.read())
+        resp = json.loads(r.read())
+    if not (isinstance(resp, dict) and resp.get("choices")):  # some gateways send their errors with HTTP 200
+        raise RuntimeError(f"HTTP 200 without an answer: {json.dumps(resp)[:500]}")
+    return resp
 
 
-def model_id(server):
-    with urllib.request.urlopen(server.rstrip("/") + "/v1/models", timeout=30) as r:
+def model_id(a):
+    """The name of the served model, from the place chat() uses. A hosted API lists many: the first of them would be an
+    arbitrary model."""
+    url = a.server.rstrip("/") + ("/models" if a.api_base else "/v1/models")
+    with urllib.request.urlopen(urllib.request.Request(url, headers=_auth_headers(a)), timeout=30) as r:
         data = json.loads(r.read())["data"]
+    if a.api_base and len(data) > 1:
+        raise SystemExit(f"{url} lists {len(data)} models: name one with --model")
     return data[0]["id"]
 
 
@@ -534,7 +568,7 @@ def main(argv=None):
     pending = [it for it in items if it["question_id"] not in done]
     if pending:
         sandbox = require_sandbox(a.allow_unsandboxed)  # before the first request: they cost hours
-        model = a.model or model_id(a.server)
+        model = a.model or model_id(a)
         check_resume(out, dict(vars(a), model=model), have)
         (out / f"config.{time.strftime('%Y%m%d-%H%M%S')}.json").write_text(
             json.dumps({**vars(a), "model": model, "n_items": len(items), "n_pending": len(pending),
@@ -564,7 +598,7 @@ def main(argv=None):
                                         "t": time.strftime("%F %T")}) + "\n")
                 print(json.dumps({"question_id": it["question_id"], "error": err[:200]}), flush=True)
             return
-        choice = (resp or {}).get("choices", [{}])[0]
+        choice = resp["choices"][0]
         msg = choice.get("message") or {}
         content = msg.get("content") or ""
         code = extract_code(content, thinking=False)
@@ -572,7 +606,7 @@ def main(argv=None):
         with grade_lock:  # one grader at a time: the per-problem wall-clock budget must not depend on --concurrency
             passed = grade_livecodebench(it, code)
             passed_lenient, lenient_src = lenient_pass(it, content, reasoning, passed)
-        usage = (resp or {}).get("usage") or {}
+        usage = resp.get("usage") or {}
         rec = {"question_id": it["question_id"], "arm": a.arm, "difficulty": it["difficulty"],
                "platform": it["platform"], "passed": bool(passed), "cap_hit": choice.get("finish_reason") == "length",
                "finish_reason": choice.get("finish_reason"), "completion_tokens": usage.get("completion_tokens"),
@@ -594,10 +628,11 @@ def main(argv=None):
     with ThreadPoolExecutor(max_workers=max(1, a.concurrency)) as ex:
         list(ex.map(one, todo))
     want = {it["question_id"] for it in items}  # the summary covers exactly the --ids set
-    results = [json.loads(x) for x in res_f.read_text().splitlines()]
+    results = [json.loads(x) for x in res_f.read_text().splitlines()] if res_f.exists() else []
     results = [r for r in results if r["question_id"] in want and not r.get("error")]
-    (out / "summary.json").write_text(json.dumps(summarize(results), indent=1) + "\n")
-    print(json.dumps(summarize(results)))
+    if results:  # else no request was answered: that is no score of 0
+        (out / "summary.json").write_text(json.dumps(summarize(results), indent=1) + "\n")
+        print(json.dumps(summarize(results)))
     missing = sorted(want - {r["question_id"] for r in results})
     if missing:  # a run with unanswered problems must not look finished (a queue marks it failed; resume retries)
         print(json.dumps({"missing": missing}), file=sys.stderr)

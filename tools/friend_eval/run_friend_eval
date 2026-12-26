@@ -352,6 +352,7 @@ if [ "$BACKEND" = "auto" ]; then
 fi
 
 mkdir -p "$OUT_ROOT"
+FAILED=""  # arms without an answer to every problem
 
 # Apply optional problem sharding (--shard k/N)
 SHARD_TAG=""
@@ -465,7 +466,8 @@ for rf in sorted(out_root.glob("*/results.jsonl")):
         continue
     by_id = {r["question_id"]: r for r in rows}
     bmeta_f = rf.parent / "batch_meta.json"
-    bwall = json.loads(bmeta_f.read_text()).get("batch_wall_s") if bmeta_f.exists() else None
+    bmeta = json.loads(bmeta_f.read_text()) if bmeta_f.exists() else {}
+    bwall, btoks, missing = bmeta.get("batch_wall_s"), bmeta.get("batch_tokens"), bmeta.get("missing") or 0
     summary["arms"][arm_dir] = {}
     eval_sets = [("run_total", list(by_id.keys()))] + [(k, v) for k, v in subsets.items() if v]
     for sname, sids in eval_sets:
@@ -482,16 +484,16 @@ for rf in sorted(out_root.glob("*/results.jsonl")):
         mpt = round(statistics.mean(ptoks)) if ptoks else "-"
         mw = round(statistics.mean(walls))
         req_tps = round(sum(toks) / max(0.1, sum(walls)), 1)
-        btps = round(sum(toks) / max(0.1, bwall), 1) if (bwall and len(hit) == len(by_id)) else None
+        btps = round(btoks / bwall, 1) if (btoks and bwall and len(hit) == len(by_id)) else None
         tps_str = f"{req_tps}" + (f" ({btps})" if btps else "")
-        tot_expected = len(sids) if sname != "run_total" else len(hit)
+        tot_expected = len(sids) if sname != "run_total" else len(hit) + missing
         summary["arms"][arm_dir][sname] = {
             "done": f"{len(hit)}/{tot_expected}", "strict": p, "lenient": pl,
             "caps": c, "mean_tokens": mt, "mean_req_wall_s": mw,
             "req_tok_per_s": req_tps, "batch_tok_per_s": btps,
         }
         # Only suppress run_total when an entire standard subset matches 100% of by_id
-        if sname == "run_total" and any(len(v) == len(by_id) and all(q in by_id for q in v) for v in subsets.values() if v):
+        if sname == "run_total" and not missing and any(len(v) == len(by_id) and all(q in by_id for q in v) for v in subsets.values() if v):
             continue
         md.append(
             f"| `{sname}` (`{len(hit)}/{tot_expected}`) | **{arm_dir}** | **{p}/{len(hit)} ({100*p/len(hit):.1f}%)** "
@@ -502,6 +504,32 @@ md_text = "\n".join(md) + "\n"
 (out_root / "FRIEND_EVAL_SUMMARY.md").write_text(md_text)
 (out_root / "FRIEND_EVAL_SUMMARY.json").write_text(json.dumps(summary, indent=2) + "\n")
 print("\n" + md_text)
+PY
+}
+
+rows_in() { if [ -f "$1/results.jsonl" ]; then wc -l < "$1/results.jsonl" | tr -d ' '; else echo 0; fi; }
+
+# After the grader: note in <dir>/batch_meta.json what the scoreboard needs. A rerun keeps the rows that are there, so
+# the time is that of the runs that added rows, with the tokens they added; `missing` is what still has no answer.
+write_batch_meta() {  # <dir> <rows before> <wall seconds> <effort> [endpoint]
+  "$PY" - "$ACTIVE_IDS_FILE" "$@" <<'PY'
+import json, pathlib, sys
+ids, out, before, wall, effort, *endpoint = sys.argv[1:]
+out = pathlib.Path(out)
+rf, mf = out / "results.jsonl", out / "batch_meta.json"
+rows = [json.loads(x) for x in rf.read_text().splitlines()] if rf.exists() else []
+new = [r for r in rows[int(before):] if not r.get("error")]
+old = json.loads(mf.read_text()) if mf.exists() else {}
+if old.get("batch_tokens") is None:  # nothing yet, or from before 2026-12-26: a time without its tokens
+    old = {"batch_tokens": 0, "batch_wall_s": 0}
+meta = {"batch_wall_s": old["batch_wall_s"] + (int(wall) if new else 0),
+        "batch_tokens": old["batch_tokens"] + sum(int(r.get("completion_tokens") or 0) for r in new),
+        "missing": len(set(pathlib.Path(ids).read_text().split())
+                       - {r.get("question_id") for r in rows if not r.get("error")}),
+        "effort": effort}
+if endpoint:
+    meta["endpoint"] = endpoint[0]
+mf.write_text(json.dumps(meta) + "\n")
 PY
 }
 
@@ -577,6 +605,7 @@ if [ "$BACKEND" = "endpoint" ]; then
     out_dir="$OUT_ROOT/$arm_name"
     mkdir -p "$out_dir"
     log "Evaluating live endpoint $EP_URL [$arm_name] (effort=$eff, suite=$SUITE, concurrency=$EP_CONC)..."
+    had="$(rows_in "$out_dir")"
     t0=$(date +%s)
     grade --server "$EP_URL" ${API_BASE_FLAG[@]+"${API_BASE_FLAG[@]}"} --problems "$PROBS" --ids "$ACTIVE_IDS_FILE" \
       --arm "$arm_name" --effort "$eff" --max-tokens "$MAX_TOKENS" --concurrency "$EP_CONC" \
@@ -590,8 +619,9 @@ if [ "$BACKEND" = "endpoint" ]; then
       rc=$?
     fi
     wall=$(( $(date +%s) - t0 ))
-    "$PY" -c 'import json,sys; print(json.dumps({"batch_wall_s": int(sys.argv[1]), "effort": sys.argv[2], "endpoint": sys.argv[3]}))' "$wall" "$eff" "$EP_URL" > "$out_dir/batch_meta.json"
+    write_batch_meta "$out_dir" "$had" "$wall" "$eff" "$EP_URL"
     log "Finished $arm_name in ${wall}s (rc=$rc)"
+    [ "$rc" = 0 ] || FAILED="$FAILED $arm_name"
     summarize_progress
   done
 
@@ -736,6 +766,7 @@ PY
       local eff_arm="${arm_name}${eff_tag}"
       local eff_dir="$OUT_ROOT/$eff_arm"
       mkdir -p "$eff_dir"
+      local had="$(rows_in "$eff_dir")"
       local t0=$(date +%s)
       grade --server "http://127.0.0.1:$port" --problems "$PROBS" --ids "$ACTIVE_IDS_FILE" \
         --arm "$eff_arm" --effort "$eff" --max-tokens "$MAX_TOKENS" --retries 3 --out "$eff_dir"
@@ -748,7 +779,7 @@ PY
       fi
       [ "$rc" -ne 0 ] && worst_rc=$rc
       local wall=$(( $(date +%s) - t0 ))
-      "$PY" -c 'import json,sys; print(json.dumps({"batch_wall_s": int(sys.argv[1]), "effort": sys.argv[2]}))' "$wall" "$eff" > "$eff_dir/batch_meta.json"
+      write_batch_meta "$eff_dir" "$had" "$wall" "$eff"
       log "[port $port] Finished $eff_arm in ${wall}s (rc=$rc)"
     done
 
@@ -770,13 +801,14 @@ PY
   idx=0
   while [ "$idx" -lt "${#CELLS[@]}" ]; do
     if [ "$WORKERS" -le 1 ] || [ $(( idx + 1 )) -ge "${#CELLS[@]}" ]; then
-      run_sushi_cell "${CELLS[$idx]}" 11435
+      run_sushi_cell "${CELLS[$idx]}" 11435 || FAILED="$FAILED ${CKPT_NAME}_${CELLS[$idx]##*:}"
       idx=$(( idx + 1 ))
     else
       log "Launching 2 cells in parallel: ${CELLS[$idx]} & ${CELLS[$((idx+1))]}"
       run_cell_apart "${CELLS[$idx]}" 11435 & p1=$!; ACTIVE_PIDS+=("$p1")
       run_cell_apart "${CELLS[$((idx+1))]}" 11455 & p2=$!; ACTIVE_PIDS+=("$p2")
-      wait "$p1"; wait "$p2"
+      wait "$p1" || FAILED="$FAILED ${CKPT_NAME}_${CELLS[$idx]##*:}"
+      wait "$p2" || FAILED="$FAILED ${CKPT_NAME}_${CELLS[$((idx+1))]##*:}"
       drop_pid "$p1"; drop_pid "$p2"
       idx=$(( idx + 2 ))
     fi
@@ -901,6 +933,8 @@ SH
 
     # CRITICAL: VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY ensures Ray copies DSV41_LOOP_* & CUDA_HOME to all remote Spark workers!
     # RAY_DEDUP_LOGS=0: otherwise Ray folds the ranks' "bound weights" lines, which the check below counts, into one.
+    # The last three: ablations that a shell may still export score another model under this arm's name. Set to 0, not
+    # unset, so that Ray also overrides what its workers were started with.
     unset PYTORCH_CUDA_ALLOC_CONF
     env \
       VLLM_ENGINE_READY_TIMEOUT_S=3600 \
@@ -913,6 +947,7 @@ SH
       DSV41_LOOP_ZERO="0" \
       DSV41_LOOP_CD_OMEGA="$om" \
       DSV41_LOOP_CD_REF="prev" \
+      DSV41_LOOP_CONTROL_T1=0 DSV41_LOOP_ANCHOR_ONLY=0 DSV41_LOOP_DISABLE_LORA=0 \
       "$VLLM_BIN" serve "$MODEL_DIR" \
         --served-model-name "deepseek-v41-flash-1017" \
         --host 127.0.0.1 --port "$port" \
@@ -947,11 +982,14 @@ SH
       exit 1
     fi
 
-    # Verify all TP ranks actually bound the dsv41_loop adapter when depth > 1 (zero chance of silent stock T=1 fallback!)
+    # Verify all TP ranks actually bound the dsv41_loop adapter when depth > 1 (zero chance of silent stock T=1 fallback!),
+    # with the depth and omega of this arm
     if [ "$d" -gt 1 ]; then
-      bound_cnt=$({ grep -o "dsv41_loop: bound weights on tp_rank=[0-9]*" "$out_dir/vllm.log" 2>/dev/null || true; } | sort -u | wc -l | tr -d ' ')
+      om3="$("$PY" -c 'import sys; print("%.3f" % float(sys.argv[1]))' "$om")"  # as the plugin prints it
+      bound_cnt=$({ grep "dsv41_loop: bound weights on .*(depth=$d zero=[^ ]* cd_omega=$om3 " "$out_dir/vllm.log" 2>/dev/null || true; } \
+        | grep -o "tp_rank=[0-9]*" | sort -u | wc -l | tr -d ' ')
       if [ "$bound_cnt" -lt "$VLLM_TP" ]; then
-        log "FATAL: Expected $VLLM_TP TP ranks to bind dsv41_loop weights, but saw $bound_cnt in $out_dir/vllm.log!"
+        log "FATAL: Expected $VLLM_TP TP ranks to bind dsv41_loop weights with depth=$d cd_omega=$om3, but saw $bound_cnt in $out_dir/vllm.log!"
         grep "dsv41_loop" "$out_dir/vllm.log" || true
         kill -TERM "$spid" 2>/dev/null || true
         exit 6
@@ -966,6 +1004,7 @@ SH
       eff_arm="${arm_name}${eff_tag}"
       eff_dir="$OUT_ROOT/$eff_arm"
       mkdir -p "$eff_dir"
+      had="$(rows_in "$eff_dir")"
       t0=$(date +%s)
       grade --server "http://127.0.0.1:$port" --problems "$PROBS" --ids "$ACTIVE_IDS_FILE" \
         --arm "$eff_arm" --effort "$eff" --max-tokens "$MAX_TOKENS" --concurrency "$VLLM_CONC" \
@@ -979,8 +1018,9 @@ SH
         rc=$?
       fi
       wall=$(( $(date +%s) - t0 ))
-      "$PY" -c 'import json,sys; print(json.dumps({"batch_wall_s": int(sys.argv[1]), "effort": sys.argv[2]}))' "$wall" "$eff" > "$eff_dir/batch_meta.json"
+      write_batch_meta "$eff_dir" "$had" "$wall" "$eff"
       log "Finished $eff_arm in ${wall}s (rc=$rc)"
+      [ "$rc" = 0 ] || FAILED="$FAILED $eff_arm"
     done
 
     kill -TERM "$spid" 2>/dev/null || true
@@ -992,4 +1032,9 @@ SH
   done
 fi
 
+if [ -n "$FAILED" ]; then
+  log "INCOMPLETE:$FAILED (see the errors above, and errors.jsonl in $OUT_ROOT/<arm>). Run the same command again: it"
+  log "asks only the problems that have no answer yet. $OUT_ROOT/FRIEND_EVAL_SUMMARY.md counts the answered ones only."
+  exit 3
+fi
 log "ALL REQUESTED EVALS COMPLETE! Share back: $OUT_ROOT/FRIEND_EVAL_SUMMARY.md and $OUT_ROOT/FRIEND_EVAL_SUMMARY.json"
