@@ -152,6 +152,21 @@ def test_code_that_exits_on_import_has_not_passed(tmp_path):
     assert A._grade_hidden(ws, "import mod\nassert mod.OK") == (True, "")
 
 
+def test_the_public_test_is_graded_as_it_was_given(tmp_path, monkeypatch):
+    # as in mvcc_snapshot_kv, whose hidden test the broken code passes
+    task = dict(TASK, hidden_test="import mod")
+    spoil = "OK = {}\nopen('test_public.py', 'w').write('def test_a(): assert {}')"
+    first = {"tool": _call(tool="edit_file", path="./test_public.py", old="assert mod.OK", new="pass"),
+             "code": _edit(spoil.format(False, True)), "right": _edit(spoil.format(True, False)),
+             "link": _edit("OK = True\nimport os\nos.remove('test_public.py')\nos.symlink('missing', 'test_public.py')")}
+
+    def chat(t, n):
+        return first[t] if n == 1 else _call(tool="run_tests") if n == 2 else _call(tool="finish")
+    _run_main(tmp_path, monkeypatch, [dict(task, task_id=t) for t in first], chat)
+    rows, _ = _results(tmp_path)
+    assert {t: r["public_passed"] for t, r in rows.items()} == {"tool": False, "code": False, "right": True, "link": True}
+
+
 def test_finished_tasks_survive_a_run_that_dies(tmp_path, monkeypatch):
     (tmp_path / "o").mkdir()
     (tmp_path / "o" / "results.jsonl").write_text("an earlier run\n")

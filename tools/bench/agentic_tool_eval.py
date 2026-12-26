@@ -13,7 +13,8 @@ refuses to start, unless --allow-unsandboxed.
 The model is asked in thinking mode with an explicit --effort. Until 2026-12 the request sent only {"thinking": true},
 which DeepSeek-V4.1's chat template ignores, so those runs were in chat mode: their summaries say
 "agentic16_multistep_repo_debug", without `prompt_mode`, and must not be compared with these. Until 2026-12-26 a
-workspace whose code exited with status 0 on import also passed both tests: older scores can be too high by such tasks.
+workspace whose code exited with status 0 on import also passed both tests, and the model could edit test_public.py, by
+which it was then graded: older scores can be off by such tasks.
 
 Records Pass@1, mean/median completion tokens, mean turns, tool-call parse validity rate, wall-clock time, and tok/s.
 Includes `--self-test` to verify all 16 tasks fail unpatched (0/16) and pass under reference gold fixes (16/16).
@@ -2196,6 +2197,8 @@ def _exec_tool(root: pathlib.Path, call: dict[str, Any]) -> tuple[str, bool]:
             return ("\n".join(hits[:80]) or "(no matches)"), False
         if t == "edit_file":
             p = _safe_rel(root, str(call["path"]))
+            if p == root.resolve() / "test_public.py":
+                return "ERROR: test_public.py is the given test and cannot be edited; fix the code it tests", False
             src = p.read_text()
             old, new = str(call["old"]), str(call["new"])
             if old not in src:
@@ -2308,7 +2311,12 @@ def run_one_task(task: dict[str, Any], server: str, model: str, max_turns: int, 
                     "completion_tokens": comp_tokens, "cap_hits": cap_hits,
                     "wall_s": round(time.perf_counter() - t0, 2), "error": err_msg,
                     "hidden_log": ""}
-        pub_ok, _ = _run_pytest_quiet(root, "test_public.py")
+        # the test as given: the workspace's copy could have been changed by the code under test. A new name, because
+        # that code may also have put a link or a directory in the place of the old one.
+        with tempfile.NamedTemporaryFile("w", dir=root, prefix="given_", suffix=".py") as given:
+            given.write(task["files"]["test_public.py"])
+            given.flush()
+            pub_ok, _ = _run_pytest_quiet(root, pathlib.Path(given.name).name)
         hid_ok, hid_log = _grade_hidden(root, task["hidden_test"])
         passed = bool(pub_ok and hid_ok)
         wall_s = time.perf_counter() - t0
