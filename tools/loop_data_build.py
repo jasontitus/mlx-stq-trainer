@@ -6,8 +6,8 @@ Sources (repeat --source KIND:PATH[:N]); every item is {prompt, answer[, reasoni
   jackrong  Jackrong/DeepSeek-V4.1-Flash-Nemotron-Competitive-Coding-Distill (input / output with <think>...</think>):
             the final solution is the answer; the reasoning is kept only when the whole row fits --max-tokens
   luvette   luvette/DeepSeek-V4.1-Flash-SFT (prompt / response [/ reasoning], verified flag honoured)
-  traces    generic jsonl/parquet: {prompt, answer|response[, reasoning|reasoning_content]} or {messages: [...]
-            [, tools]}; a messages row renders IN FULL (every turn, exl3_mlx.dsv41_turns), thinking per --think-frac
+  traces    generic jsonl/parquet: {prompt, answer|response[, reasoning|reasoning_content][, effort]} or
+            {messages: [...][, tools]}; a recorded effort is the header of the row; a messages row renders IN FULL (every turn, exl3_mlx.dsv41_turns), thinking per --think-frac
   ret       retention rows (KL-only in the trainer): same fields; the reasoning is dropped (messages: chat mode)
   agent     multi-turn tool-use trajectories in the normalized schema (one JSON object per line):
               {id, source, repo, task_id, effort, split: train|heldout, tools: [OpenAI function tools],
@@ -21,7 +21,7 @@ Sources (repeat --source KIND:PATH[:N]); every item is {prompt, answer[, reasoni
             least one supervised turn), never mid-turn.
 Looped-Qwen lessons applied here:
   - drop over-long rows instead of truncating mid-answer (v3 --drop-truncated);
-  - effort tag by reasoning TOKEN length (v3 Fix 2), and --think-frac decides how many items keep their reasoning;
+  - effort tag by reasoning TOKEN length (v3 Fix 2) for rows whose source records no effort, and --think-frac decides how many items keep their reasoning;
   - --verified-ids keeps only items whose id a test runner passed (v3: verify every coding item);
   - --exclude removes items whose normalized prompt matches an eval item (no benchmark contamination).
 
@@ -108,7 +108,7 @@ def items_from(kind, rows, stats=None):
             if reasoning is None and answer is not None and THINK_END in str(answer):
                 reasoning, answer = split_think(answer)
             out.append({"src_id": str(r.get("id", i)), "prompt": prompt, "answer": answer,
-                        "reasoning": None if kind == "ret" else (reasoning or None)})
+                        "reasoning": None if kind == "ret" else (reasoning or None), "effort": r.get("effort")})
     return [x for x in out if "messages" in x or (x["prompt"] and x["answer"])]
 
 
@@ -208,7 +208,8 @@ def main():
                 kept += 1
                 continue
             think = kind != "ret" and it["reasoning"] is not None and rng.random() < a.think_frac
-            ids, ls, info = enc.row(it["prompt"], it["answer"], reasoning=it["reasoning"] if think else None)
+            ids, ls, info = enc.row(it["prompt"], it["answer"], reasoning=it["reasoning"] if think else None,
+                                    effort=it.get("effort") if think else None)
             if think and len(ids) - 1 > a.max_tokens:  # too long with its reasoning: fall back to the direct answer
                 ids, ls, info = enc.row(it["prompt"], it["answer"])
             if len(ids) - 1 > a.max_tokens:
