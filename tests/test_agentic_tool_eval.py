@@ -159,3 +159,39 @@ def test_a_server_that_is_down_gives_no_score(tmp_path, monkeypatch):
         _run_main(tmp_path, monkeypatch, [TASK], chat)
     assert (tmp_path / "o" / "summary.json").read_text() == "an earlier run"
     assert "connection refused" in (tmp_path / "o" / "results.partial.jsonl").read_text()
+
+
+def test_requests_put_the_deepseek_template_in_thinking_mode(tmp_path, monkeypatch):
+    jinja2 = pytest.importorskip("jinja2")
+    env = jinja2.Environment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
+    tpl = env.from_string((Path(__file__).resolve().parent / "fixtures" / "dsv41_chat_template.jinja").read_text())
+    sent = []
+
+    class Reply:
+        def __init__(self, body):
+            self.body = json.dumps(body).encode()
+
+        def read(self):
+            return self.body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def urlopen(req, timeout):
+        sent.append(json.loads(req.data))
+        cut = {"choices": [{"finish_reason": "length", "message": {"content": None}}]}
+        return Reply(cut if len(sent) == 1 else _call(tool="finish"))
+    monkeypatch.setattr(A.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(A, "TASKS", [TASK])
+    monkeypatch.setattr(sys, "argv", ["x", "--out", str(tmp_path / "o"), "--effort", "high"])
+    A.main()
+    for body in sent:  # as a server renders it: the top-level effort and the kwargs reach the template
+        text = tpl.render(messages=body["messages"], add_generation_prompt=True,
+                          reasoning_effort=body["reasoning_effort"], **body["chat_template_kwargs"])
+        assert text.endswith("<｜Assistant｜><think>") and "Reasoning Effort: 75 " in text
+    _, summary = _results(tmp_path)
+    assert summary["prompt_mode"] == "thinking" and summary["reasoning_effort"] == "high" and summary["cap_hits"] == 1
+    assert summary["benchmark"] != "agentic16_multistep_repo_debug"  # the name the chat-mode scores carry

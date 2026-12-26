@@ -10,6 +10,10 @@ Running the tests runs the code the model wrote. It runs in the sandbox of lcb_e
 one): no network, none of our environment, writes only to the task's own workspace. Without a working sandbox the tool
 refuses to start, unless --allow-unsandboxed.
 
+The model is asked in thinking mode with an explicit --effort. Until 2026-12 the request sent only {"thinking": true},
+which DeepSeek-V4.1's chat template ignores, so those runs were in chat mode: their summaries say
+"agentic16_multistep_repo_debug", without `prompt_mode`, and must not be compared with these.
+
 Records Pass@1, mean/median completion tokens, mean turns, tool-call parse validity rate, wall-clock time, and tok/s.
 Includes `--self-test` to verify all 16 tasks fail unpatched (0/16) and pass under reference gold fixes (16/16).
 """
@@ -2222,14 +2226,17 @@ def self_test() -> None:
     print(f"agentic_tool_eval self-test OK: 0/{len(TASKS)} unpatched -> {len(TASKS)}/{len(TASKS)} gold passed!", flush=True)
 
 
-def _chat_request(server: str, model: str, messages: list[dict[str, str]], max_tokens: int, timeout_s: float) -> dict[str, Any]:
+def _chat_request(server: str, model: str, messages: list[dict[str, str]], max_tokens: int, timeout_s: float,
+                  effort: str = "medium") -> dict[str, Any]:
     payload = {
         "model": model,
         "messages": messages,
         "max_tokens": max_tokens,
         "temperature": 0.0,
         "seed": 42,
-        "chat_template_kwargs": {"thinking": True},
+        "reasoning_effort": effort,
+        # the V4.1 template reads enable_thinking (or thinking_mode); `thinking` is the key of older DeepSeek templates
+        "chat_template_kwargs": {"thinking": True, "enable_thinking": True},
     }
     req = urllib.request.Request(
         f"{server.rstrip('/')}/v1/chat/completions",
@@ -2240,7 +2247,8 @@ def _chat_request(server: str, model: str, messages: list[dict[str, str]], max_t
         return json.loads(resp.read())
 
 
-def run_one_task(task: dict[str, Any], server: str, model: str, max_turns: int, max_tokens: int, timeout_s: float) -> dict[str, Any]:
+def run_one_task(task: dict[str, Any], server: str, model: str, max_turns: int, max_tokens: int, timeout_s: float,
+                 effort: str = "medium") -> dict[str, Any]:
     t0 = time.perf_counter()
     with tempfile.TemporaryDirectory() as td:
         root = pathlib.Path(td)
@@ -2254,6 +2262,7 @@ def run_one_task(task: dict[str, Any], server: str, model: str, max_turns: int, 
             {"role": "user", "content": f"Task (`{task['task_id']}`): {task['prompt']}\nWorkspace files: {init_files}"},
         ]
         comp_tokens = 0
+        cap_hits = 0
         valid_calls = 0
         turns = 0
         finished_cleanly = False
@@ -2261,13 +2270,15 @@ def run_one_task(task: dict[str, Any], server: str, model: str, max_turns: int, 
         for turn in range(1, max_turns + 1):
             turns = turn
             try:
-                resp = _chat_request(server, model, messages, max_tokens=max_tokens, timeout_s=timeout_s)
+                resp = _chat_request(server, model, messages, max_tokens=max_tokens, timeout_s=timeout_s,
+                                     effort=effort)
                 msg = resp["choices"][0]["message"]
             except Exception as e:  # noqa: BLE001 - the server failed, not the model: the task is not scored
                 err_msg = f"{type(e).__name__}: {e}"
                 break
             content = msg.get("content") or ""
             comp_tokens += int((resp.get("usage") or {}).get("completion_tokens") or 0)
+            cap_hits += resp["choices"][0].get("finish_reason") == "length"
             # Echo only role + content (strip prior-turn reasoning_content, matching DeepSeek multi-turn protocol)
             messages.append({"role": "assistant", "content": content})
             call = _parse_tool_call(content)
@@ -2286,7 +2297,8 @@ def run_one_task(task: dict[str, Any], server: str, model: str, max_turns: int, 
         if err_msg is not None:  # a half-done workspace says nothing about the model
             return {"task_id": task["task_id"], "passed": None, "public_passed": None, "hidden_passed": None,
                     "finished_cleanly": False, "turns": turns, "valid_tool_calls": valid_calls,
-                    "completion_tokens": comp_tokens, "wall_s": round(time.perf_counter() - t0, 2), "error": err_msg,
+                    "completion_tokens": comp_tokens, "cap_hits": cap_hits,
+                    "wall_s": round(time.perf_counter() - t0, 2), "error": err_msg,
                     "hidden_log": ""}
         pub_ok, _ = _run_pytest_quiet(root, "test_public.py")
         hid_ok, hid_log = _grade_hidden(root, task["hidden_test"])
@@ -2301,6 +2313,7 @@ def run_one_task(task: dict[str, Any], server: str, model: str, max_turns: int, 
             "turns": turns,
             "valid_tool_calls": valid_calls,
             "completion_tokens": comp_tokens,
+            "cap_hits": cap_hits,
             "wall_s": round(wall_s, 2),
             "error": None,
             "hidden_log": "" if hid_ok else hid_log[:500],
@@ -2314,7 +2327,9 @@ def main() -> None:
     ap.add_argument("--model", default="deepseek-v41-flash-1017")
     ap.add_argument("--arm", default="arm")
     ap.add_argument("--max-turns", type=int, default=8)
-    ap.add_argument("--max-tokens", type=int, default=8192)
+    ap.add_argument("--max-tokens", type=int, default=16384,
+                    help="per turn, the reasoning included (16384 fits medium effort; give high effort 32768)")
+    ap.add_argument("--effort", default="medium", help="reasoning_effort of every request (low, medium, high, max)")
     ap.add_argument("--concurrency", type=int, default=16)
     ap.add_argument("--request-timeout", type=float, default=1800.0)
     ap.add_argument("--out", default="")
@@ -2335,7 +2350,8 @@ def main() -> None:
     partial.write_text("")
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.concurrency)) as ex:
         futs = {
-            ex.submit(run_one_task, t, args.server, args.model, args.max_turns, args.max_tokens, args.request_timeout): t["task_id"]
+            ex.submit(run_one_task, t, args.server, args.model, args.max_turns, args.max_tokens, args.request_timeout,
+                      args.effort): t["task_id"]
             for t in TASKS
         }
         for fut in concurrent.futures.as_completed(futs):
@@ -2372,7 +2388,11 @@ def main() -> None:
     summary = {
         "arm": args.arm,
         "sandbox": sandbox,
-        "benchmark": "agentic16_multistep_repo_debug",
+        "benchmark": "agentic16_multistep_repo_debug_thinking",
+        "prompt_mode": "thinking",
+        "reasoning_effort": args.effort,
+        "max_tokens": args.max_tokens,
+        "max_turns": args.max_turns,
         "n": n,
         "errors": len(failed),
         "pass": p,
@@ -2380,6 +2400,7 @@ def main() -> None:
         "pass_pct": round(100.0 * p / n, 1),
         "public_pass": sum(bool(r["public_passed"]) for r in results),
         "finished_cleanly": sum(bool(r["finished_cleanly"]) for r in results),
+        "cap_hits": sum(r["cap_hits"] for r in results),
         "mean_turns": round(sum(turns) / n, 2),
         "tool_call_validity_rate": round(valid_calls / tot_turns, 4),
         "total_tokens": sum_tok,
