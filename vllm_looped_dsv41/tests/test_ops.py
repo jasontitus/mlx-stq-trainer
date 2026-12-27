@@ -94,3 +94,23 @@ def test_fake_fp8_g32_bit_exact_vs_trainer():
     d = np.load(FP8_REF)
     got = ops.fake_fp8_g32(torch.from_numpy(d["x"]).bfloat16())
     assert torch.equal(got.float(), torch.from_numpy(d["q"]))
+
+
+def test_delta_rms_match_and_omega_validation():
+    torch.manual_seed(12)
+    anchor = torch.randn(5, 4, 16).bfloat16()
+    s = torch.randn(5, 4, 16).bfloat16()
+    e = {
+        "gs": torch.randn(4, 16) * 0.2,
+        "gm": torch.randn(4, 16) * 1.5,
+        "a": torch.randn(32, 4) * 0.1,
+        "b": torch.randn(4, 16) * 0.1,
+    }
+    one = ops.entry_forward(anchor, s, e, zero=False, chunk=64, delta_rms_match=True)
+    chunked = ops.entry_forward(anchor, s, e, zero=False, chunk=2, delta_rms_match=True)
+    plain = ops.entry_forward(anchor, s, e, zero=False, chunk=64, delta_rms_match=False)
+    assert torch.equal(one, chunked) and not torch.equal(one, plain)
+    with pytest.raises(ValueError, match="loop_cd_omega"):
+        ops.loop_cd_pass(-0.1, "prev", 2)
+    with pytest.raises(ValueError, match="loop_cd_omega"):
+        ops.loop_cd_pass(float("nan"), "prev", 2)

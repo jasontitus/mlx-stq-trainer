@@ -534,3 +534,26 @@ def test_resume_reads_directories_from_before_the_check(tmp_path):
     E.check_resume(tmp_path, now, rows)  # the newest one counts
     with pytest.raises(SystemExit, match="rows of \\['ctl'\\]"):
         E.check_resume(tmp_path, now, rows + [{"question_id": "b", "arm": "ctl"}])
+
+
+def test_functional_grader_isolates_stateful_solution_and_rejects_bool_for_int(trusted_programs):
+    prob = {
+        "question_id": "fn1",
+        "metadata": json.dumps({"func_name": "solve"}),
+        "public_test_cases": json.dumps([
+            {"input": "1", "output": "1", "testtype": "functional"},
+            {"input": "2", "output": "2", "testtype": "functional"},
+        ]),
+        "private_test_cases": "[]",
+    }
+    stateful = (
+        "import sys\nassert len(sys.argv) == 1\n"
+        "class Solution:\n"
+        "    def __init__(self): self.seen = 0\n"
+        "    def solve(self, x):\n"
+        "        self.seen += 1\n"
+        "        return x if self.seen == 1 else -1\n"
+    )
+    assert E.grade_livecodebench(prob, stateful, timeout_s=5) is True
+    bool_spoof = "class Solution:\n    def solve(self, x): return True if x == 1 else 2\n"
+    assert E.grade_livecodebench(prob, bool_spoof, timeout_s=5) is False

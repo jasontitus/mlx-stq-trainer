@@ -3,6 +3,7 @@
 import argparse
 import dataclasses
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -160,7 +161,10 @@ def main(argv=None):
             root = Path(args.project).expanduser().resolve()
             if not (root / "project.json").is_file():
                 raise ValueError("Not a fine-tuning project")
-            (root / "stop.request").touch()
+            stop = root / "stop.request"
+            now_ns = time.time_ns()
+            stop.touch()
+            os.utime(stop, ns=(now_ns, now_ns))
             result = {
                 "status": "stop_requested",
                 "note": "The current update may take several minutes; the last completed update will be saved.",

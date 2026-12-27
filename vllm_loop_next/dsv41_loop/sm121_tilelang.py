@@ -28,10 +28,10 @@ from .math_ops import (
     fold_wo_a_into_wo_b_lora,
     grouped_wo_a_lora_add,
     loop_cd,
-    lora_addmm,
     lora_addmm_masked,
     lora_mm_pair,
     resolve_entry_gates,
+    resolve_entry_gates_per_token,
 )
 from .phase_gate import (
     HALT_DISABLED_THRESHOLD,
@@ -39,6 +39,7 @@ from .phase_gate import (
     StepLoopPlan,
     finalize_core_exit,
     get_host_token_table,
+    resolve_tracker_max_tokens,
     track_new_request,
     update_core_exit_state,
 )
@@ -52,7 +53,7 @@ def _swiglu_clamp_bf16(gate_up: torch.Tensor, limit: float | None) -> torch.Tens
     inter = gate_up.shape[-1] // 2
     g = gate_up[..., :inter].to(torch.float32)
     u = gate_up[..., inter:].to(torch.float32)
-    if limit is not None:
+    if limit is not None and float(limit) > 0.0:
         lim = float(limit)
         g = torch.clamp(g, max=lim)
         u = torch.clamp(u, min=-lim, max=lim)
@@ -155,6 +156,7 @@ class _LoopedWOProjection:
             return self.inner(o, out)
 
         row_mask = getattr(self.attn, "_dsv41_row_mask", None)
+        lr = getattr(lora, "lora_round", "trainer")
 
         # Upgrade B fast path: `lora.wo_a is None` -> keep stock fused MXFP8 `self.inner(o, out)`!
         if lora.wo_a is None:
@@ -163,7 +165,7 @@ class _LoopedWOProjection:
             if folded_a is not None:
                 self.inner(o, out)
                 out[:rows] = lora_addmm_masked(
-                    out[:rows], o.view(rows, -1), folded_a, lora.wo_b[1], row_mask
+                    out[:rows], o.view(rows, -1), folded_a, lora.wo_b[1], row_mask, lora_round=lr
                 )
                 return out
 
@@ -194,7 +196,9 @@ class _LoopedWOProjection:
             exps = sf[:rows, : (cols // 32)].to(torch.int32)
             scales = torch.bitwise_left_shift(exps, 23).view(torch.float32).unsqueeze(-1)
             z = (vals * scales).view(rows, cols).to(torch.bfloat16)
-            out[:rows] = lora_addmm_masked(out[:rows], z, lora.wo_b[0], lora.wo_b[1], row_mask)
+            out[:rows] = lora_addmm_masked(
+                out[:rows], z, lora.wo_b[0], lora.wo_b[1], row_mask, lora_round=lr
+            )
             return out
 
         from vllm.models.deepseek_v4_1.tilelang import pdl
@@ -233,6 +237,7 @@ class _LoopedWOProjection:
             o.view(rows, groups, -1),
             lora.wo_a[0],
             lora.wo_a[1],
+            lora_round=lr,
         ).reshape(rows, cols)
         if row_mask is not None:
             m = row_mask[:rows].to(device=z.device, dtype=z.dtype).view(rows, 1)
@@ -250,7 +255,9 @@ class _LoopedWOProjection:
 
         _block32_gemm(self.inner.b, xq, sf, out, rows)
         if lora.wo_b is not None:
-            out[:rows] = lora_addmm_masked(out[:rows], z, lora.wo_b[0], lora.wo_b[1], row_mask)
+            out[:rows] = lora_addmm_masked(
+                out[:rows], z, lora.wo_b[0], lora.wo_b[1], row_mask, lora_round=lr
+            )
         return out
 
 
@@ -278,26 +285,27 @@ def _install_sm121_attn_hooks(attn: nn.Module, *, zero: bool) -> None:
         x = input_[0] if isinstance(input_, tuple) else input_
         qr_kv, bias = res if isinstance(res, tuple) else (res, None)
         row_mask = attn._dsv41_row_mask
+        lr = getattr(lora, "lora_round", "trainer")
         if lora.fused_wqa_wkv is not None and qr_kv.shape[-1] == lora.fused_wqa_wkv_out:
             out = lora_addmm_masked(
-                qr_kv, x, lora.fused_wqa_wkv[0], lora.fused_wqa_wkv[1], row_mask
+                qr_kv, x, lora.fused_wqa_wkv[0], lora.fused_wqa_wkv[1], row_mask, lora_round=lr
             )
         else:
             out = qr_kv.clone()
             if lora.fused_wqa_wkv is not None and qr_kv.shape[-1] > lora.fused_wqa_wkv_out:
                 w = lora.fused_wqa_wkv_out
                 out[..., :w] = lora_addmm_masked(
-                    out[..., :w], x, lora.fused_wqa_wkv[0], lora.fused_wqa_wkv[1], row_mask
+                    out[..., :w], x, lora.fused_wqa_wkv[0], lora.fused_wqa_wkv[1], row_mask, lora_round=lr
                 )
             else:
                 if lora.wq_a is not None:
                     out[..., : attn.q_lora_rank] = lora_addmm_masked(
-                        out[..., : attn.q_lora_rank], x, lora.wq_a[0], lora.wq_a[1], row_mask
+                        out[..., : attn.q_lora_rank], x, lora.wq_a[0], lora.wq_a[1], row_mask, lora_round=lr
                     )
                 if lora.wkv is not None:
                     kv_end = attn.q_lora_rank + lora.wkv[1].shape[1]
                     out[..., attn.q_lora_rank : kv_end] = lora_addmm_masked(
-                        out[..., attn.q_lora_rank : kv_end], x, lora.wkv[0], lora.wkv[1], row_mask
+                        out[..., attn.q_lora_rank : kv_end], x, lora.wkv[0], lora.wkv[1], row_mask, lora_round=lr
                     )
         return (out, bias) if isinstance(res, tuple) else out
 
@@ -307,13 +315,14 @@ def _install_sm121_attn_hooks(attn: nn.Module, *, zero: bool) -> None:
             return res
         x = input_[0] if isinstance(input_, tuple) else input_
         row_mask = attn._dsv41_row_mask
+        lr = getattr(attn._dsv41_lora, "lora_round", "trainer")
         if isinstance(res, tuple):
             q, bias = res
             return (
-                lora_addmm_masked(q, x, attn._dsv41_lora.wq_b[0], attn._dsv41_lora.wq_b[1], row_mask),
+                lora_addmm_masked(q, x, attn._dsv41_lora.wq_b[0], attn._dsv41_lora.wq_b[1], row_mask, lora_round=lr),
                 bias,
             )
-        return lora_addmm_masked(res, x, attn._dsv41_lora.wq_b[0], attn._dsv41_lora.wq_b[1], row_mask)
+        return lora_addmm_masked(res, x, attn._dsv41_lora.wq_b[0], attn._dsv41_lora.wq_b[1], row_mask, lora_round=lr)
 
     attn.fused_wqa_wkv.forward = hooked_fused_wqa_wkv
     attn.wq_b.forward = hooked_wq_b
@@ -351,21 +360,22 @@ def _install_sm121_shared_expert_hooks(layer: nn.Module, *, expect_shared_lora: 
             return orig_fwd(x)
 
         row_mask = shexp._dsv41_row_mask
+        lr = getattr(lora, "lora_round", "trainer")
         gate_up, _ = shexp.gate_up_proj(x)
         if lora.fused_w13 is not None:
             gate_up = lora_addmm_masked(
-                gate_up, x, lora.fused_w13[0], lora.fused_w13[1], row_mask
+                gate_up, x, lora.fused_w13[0], lora.fused_w13[1], row_mask, lora_round=lr
             )
         elif lora.w1 is not None or lora.w3 is not None:
             inter_local = gate_up.shape[-1] // 2
             gate_up = gate_up.clone()
             if lora.w1 is not None:
                 gate_up[..., :inter_local] = lora_addmm_masked(
-                    gate_up[..., :inter_local], x, lora.w1[0], lora.w1[1], row_mask
+                    gate_up[..., :inter_local], x, lora.w1[0], lora.w1[1], row_mask, lora_round=lr
                 )
             if lora.w3 is not None:
                 gate_up[..., inter_local:] = lora_addmm_masked(
-                    gate_up[..., inter_local:], x, lora.w3[0], lora.w3[1], row_mask
+                    gate_up[..., inter_local:], x, lora.w3[0], lora.w3[1], row_mask, lora_round=lr
                 )
 
         forward_mxfp8 = getattr(shexp.act_fn, "forward_mxfp8", None)
@@ -385,16 +395,20 @@ def _install_sm121_shared_expert_hooks(layer: nn.Module, *, expect_shared_lora: 
         if lora.w2 is not None:
             assert act_bf16 is not None
             if getattr(shexp.down_proj, "reduce_results", False):
-                d_local = lora_mm_pair(act_bf16, lora.w2[0], lora.w2[1], out.dtype)
+                mm_dt = torch.float32 if lora.w2[0].dtype != out.dtype else out.dtype
+                d_local = lora_mm_pair(act_bf16, lora.w2[0], lora.w2[1], mm_dt)
                 if row_mask is not None:
                     rows = out.shape[0]
-                    d_local = d_local * row_mask[:rows].to(device=out.device, dtype=out.dtype).view(
+                    d_local = d_local * row_mask[:rows].to(device=out.device, dtype=d_local.dtype).view(
                         rows, *([1] * (d_local.ndim - 1))
                     )
                 d = _tp_all_reduce(d_local)
-                out = out + d
+                if d.dtype == out.dtype or lr == "sushi":
+                    out = out + (d if d.dtype == out.dtype else d.to(out.dtype))
+                else:
+                    out = (out.to(torch.float32) + d).to(out.dtype)
             else:
-                out = lora_addmm_masked(out, act_bf16, lora.w2[0], lora.w2[1], row_mask)
+                out = lora_addmm_masked(out, act_bf16, lora.w2[0], lora.w2[1], row_mask, lora_round=lr)
         return out.view(*gate_up.shape[:-1], out.shape[-1])
 
     shexp.forward = hooked_forward
@@ -472,6 +486,13 @@ class DualDepthCudaGraphDispatcher:
             finally:
                 for m in models:
                     m._dsv41_graph_depth_override = None
+                    if hasattr(m, "_dsv41_step_plan"):
+                        m._dsv41_step_plan = None
+                    tr = getattr(m, "_dsv41_phase_tracker", None)
+                    if tr is not None:
+                        if tr.max_num_tokens > 0:
+                            tr.prepare_dummy_step(tr.max_num_tokens, depth_override=self.server_max_depth)
+                        tr.last_plan = None
                 cg_manager.graphs = primary_graphs
                 if has_resources:
                     cg_manager.graph_capture_resources = primary_resources
@@ -502,7 +523,7 @@ def register_sm121(cfg: Any, bundle: Any) -> None:
     from vllm.sequence import IntermediateTensors
     from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
-    from .plugin import ShardedLayerLoRA, _tp_info
+    from .plugin import ShardedLayerLoRA, _tp_gather_int, _tp_info
 
     # Disable sequence-parallel prefill so full tokens reach WorkspaceEntry / LoopCD.
     sp_prefill.resolve_min_rows = lambda *_a, **_kw: 0
@@ -538,12 +559,43 @@ def register_sm121(cfg: Any, bundle: Any) -> None:
                 f"[{bundle.core_start}, {bundle.core_end}) across [{self.start_layer}, {self.end_layer})."
             )
 
+        model_cfg = getattr(self, "config", getattr(vllm_config.model_config, "hf_config", None))
+        if model_cfg is not None:
+            m_hidden = getattr(model_cfg, "hidden_size", None)
+            if m_hidden is not None and int(m_hidden) != bundle.hidden_size:
+                raise ValueError(
+                    f"dsv41_loop SM121 bundle hidden_size={bundle.hidden_size} != model hidden_size={m_hidden}"
+                )
+            m_hc = getattr(model_cfg, "hc_mult", None)
+            if m_hc is not None and int(m_hc) != bundle.hc_mult:
+                raise ValueError(
+                    f"dsv41_loop SM121 bundle hc_mult={bundle.hc_mult} != model hc_mult={m_hc}"
+                )
+        total_layers = int(getattr(model_cfg, "num_hidden_layers", self.end_layer))
+
+        ced_start = getattr(self, "ced_decoder_start", None)
+        if ced_start is not None and int(ced_start) >= bundle.core_start:
+            raise NotImplementedError(
+                f"dsv41_loop SM121 requires ced_decoder_start ({ced_start}) < core_start ({bundle.core_start})."
+            )
+
+        bad_core = [lid for lid in bundle.core_lora if not (bundle.core_start <= lid < bundle.core_end)]
+        if bad_core:
+            raise ValueError(
+                f"dsv41_loop SM121 core_lora has layer IDs {bad_core} outside [{bundle.core_start}, {bundle.core_end})"
+            )
+        bad_coda = [lid for lid in bundle.coda_lora if not (bundle.core_end <= lid < total_layers)]
+        if bad_coda:
+            raise ValueError(
+                f"dsv41_loop SM121 coda_lora has layer IDs {bad_coda} outside [{bundle.core_end}, {total_layers})"
+            )
+
         aux_conflict = set(getattr(self, "aux_hidden_state_layers", ())) & set(
-            range(bundle.core_start + 1, bundle.core_end + 1)
+            range(bundle.core_start, bundle.core_end + 1)
         )
         if aux_conflict:
             raise NotImplementedError(
-                f"dsv41_loop does not support aux_hidden_state_layers inside/at end of core: {sorted(aux_conflict)}"
+                f"dsv41_loop does not support aux_hidden_state_layers inside/at boundary of core: {sorted(aux_conflict)}"
             )
 
         cand_src = getattr(self.layers[bundle.core_start].attn, "candidate_source_layer", -1)
@@ -625,12 +677,26 @@ def register_sm121(cfg: Any, bundle: Any) -> None:
             q: (ew.anchor_only(delta_rms_match=bundle.delta_rms_match) if cfg.anchor_only else ew).to(device)
             for q, ew in bundle.entries.items()
         }
-        self._dsv41_halt_head = (
-            None if (cfg.zero or bundle.halt_head is None) else bundle.halt_head.to(device)
+        halt_enabled = (
+            not cfg.zero
+            and bundle.halt_head is not None
+            and (cfg.halt_threshold > 0.0 or cfg.dynamic_depth)
         )
+        self._dsv41_halt_head = bundle.halt_head.to(device) if halt_enabled and bundle.halt_head is not None else None
 
         norm_dt = sample_layer.attn_norm.weight.dtype
         lora_dtype = torch.float32 if (cfg.fp32_lora or norm_dt == torch.float16) else torch.bfloat16
+
+        sample_attn = sample_layer.attn
+        sample_shexp = getattr(sample_layer.ffn, "shared_experts", None)
+        wq_b_parts = _tp_gather_int(sample_attn.n_local_heads * sample_attn.head_dim, tp_size)
+        wo_a_parts = _tp_gather_int(sample_attn.n_local_groups, tp_size)
+        wo_b_parts = _tp_gather_int(sample_attn.n_local_groups * sample_attn.o_lora_rank, tp_size)
+        shexp_parts = (
+            _tp_gather_int(sample_shexp.gate_up_proj.output_size_per_partition // 2, tp_size)
+            if sample_shexp is not None
+            else None
+        )
 
         def bind_layer(lid: int, raw: LayerLoRA) -> None:
             layer = self.layers[lid]
@@ -657,12 +723,17 @@ def register_sm121(cfg: Any, bundle: Any) -> None:
                 lora_dtype=lora_dtype,
                 q_lora_rank=int(attn.q_lora_rank),
                 skip_wo_a=cfg.skip_wo_a,
+                lora_round=bundle.lora_round,
+                wq_b_part_sizes=wq_b_parts,
+                wo_a_part_groups=wo_a_parts,
+                wo_b_part_sizes=wo_b_parts,
+                shexp_part_sizes=shexp_parts,
             )
             attn._dsv41_lora = sharded
             if shexp is not None:
                 shexp._dsv41_lora = sharded
 
-        if not cfg.disable_lora:
+        if not cfg.disable_lora and not cfg.zero:
             for lid, raw in bundle.core_lora.items():
                 if self.start_layer <= lid < self.end_layer:
                     bind_layer(lid, raw)
@@ -1021,50 +1092,85 @@ def register_sm121(cfg: Any, bundle: Any) -> None:
 
             # 2. Recurrent Core: layers [core_start, core_end) x active_depth passes
             tracker: PhaseGateTracker | None = getattr(self, "_dsv41_phase_tracker", None)
-            step_plan: StepLoopPlan | None = getattr(self, "_dsv41_step_plan", None)
+            step_plan: StepLoopPlan | None = getattr(self, "_dsv41_step_plan", None) or (
+                tracker.last_plan if tracker is not None else None
+            )
             graph_depth_override: int | None = getattr(self, "_dsv41_graph_depth_override", None)
             halt_head: HaltHeadWeights | None = getattr(self, "_dsv41_halt_head", None)
 
-            if graph_depth_override is not None:
+            if effective_control:
+                active_depth = 1
+            elif graph_depth_override is not None:
                 active_depth = graph_depth_override
             elif step_plan is not None:
                 active_depth = step_plan.step_max_depth
             else:
                 active_depth = cfg.depth
 
+            saved_topk: torch.Tensor | None = None
+            core_start_attn = self.layers[bundle.core_start].attn
+            topk_buf = getattr(self, "topk_indices_buffer", None)
+            if (
+                active_depth > 1
+                and topk_buf is not None
+                and not getattr(core_start_attn, "is_index_source", True)
+            ):
+                saved_topk = topk_buf[: positions.shape[0]].clone()
+
             is_capturing = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+            step_halt_head = halt_head
+            if step_halt_head is not None:
+                if tracker is not None:
+                    can_halt_under_graph = tracker.allow_dynamic_override or (
+                        tracker.default_halt_threshold is not None and float(tracker.default_halt_threshold) > 0.0
+                    )
+                    if is_capturing:
+                        if not can_halt_under_graph:
+                            step_halt_head = None
+                    elif step_plan is not None and not step_plan.any_halt_active:
+                        step_halt_head = None
+                elif cfg.halt_threshold <= 0.0:
+                    step_halt_head = None
             use_per_token_ctrl = (
                 active_depth > 1
                 and not cfg.zero
-                and (tracker is not None or halt_head is not None)
+                and not effective_control
+                and (
+                    (tracker is not None and not (step_plan is not None and step_plan.all_t1_bypass))
+                    or step_halt_head is not None
+                )
             )
             n_core_tok = anchor_h.shape[0]
             if use_per_token_ctrl:
-                row_target_depth = (
-                    tracker.row_target_depth
-                    if tracker is not None
-                    else torch.full((n_core_tok,), active_depth, dtype=torch.int32, device=anchor_h.device)
-                )
-                row_cd_omega = (
-                    tracker.row_cd_omega
-                    if tracker is not None
-                    else torch.full((n_core_tok,), cfg.cd_omega, dtype=torch.float32, device=anchor_h.device)
-                )
-                row_cd_use_first = (
-                    tracker.row_cd_use_first
-                    if tracker is not None
-                    else torch.full((n_core_tok,), cfg.cd_ref == "first", dtype=torch.bool, device=anchor_h.device)
-                )
-                row_halt_thr = (
-                    tracker.row_halt_threshold
-                    if tracker is not None
-                    else torch.full(
+                if tracker is not None:
+                    if decoder_compacted and ced_indices is not None:
+                        row_target_depth = gather_rows(tracker.row_target_depth[:full_num_tokens], ced_indices)
+                        row_cd_omega = gather_rows(tracker.row_cd_omega[:full_num_tokens], ced_indices)
+                        row_cd_use_first = gather_rows(tracker.row_cd_use_first[:full_num_tokens], ced_indices)
+                        row_halt_thr = gather_rows(tracker.row_halt_threshold[:full_num_tokens], ced_indices)
+                    else:
+                        row_target_depth = tracker.row_target_depth
+                        row_cd_omega = tracker.row_cd_omega
+                        row_cd_use_first = tracker.row_cd_use_first
+                        row_halt_thr = tracker.row_halt_threshold
+                else:
+                    row_target_depth = torch.full(
+                        (n_core_tok,), active_depth, dtype=torch.int32, device=anchor_h.device
+                    )
+                    row_cd_omega = torch.full(
+                        (n_core_tok,), cfg.cd_omega, dtype=torch.float32, device=anchor_h.device
+                    )
+                    row_cd_use_first = torch.full(
+                        (n_core_tok,), cfg.cd_ref == "first", dtype=torch.bool, device=anchor_h.device
+                    )
+                    row_halt_thr = torch.full(
                         (n_core_tok,),
-                        cfg.halt_threshold if (halt_head is not None and cfg.halt_threshold > 0.0) else HALT_DISABLED_THRESHOLD,
+                        cfg.halt_threshold
+                        if (step_halt_head is not None and cfg.halt_threshold > 0.0)
+                        else HALT_DISABLED_THRESHOLD,
                         dtype=torch.float32,
                         device=anchor_h.device,
                     )
-                )
             else:
                 row_target_depth = row_cd_omega = row_cd_use_first = row_halt_thr = None
 
@@ -1077,14 +1183,22 @@ def register_sm121(cfg: Any, bundle: Any) -> None:
             core_exit = self.layers[bundle.core_end - 1]
             try:
                 for p in range(active_depth):
+                    if p > 0 and saved_topk is not None and topk_buf is not None:
+                        topk_buf[: positions.shape[0]].copy_(saved_topk)
+
                     if p == 0:
-                        pass_in = anchor_h
+                        pass_in = anchor_h.clone() if active_depth > 1 else anchor_h
                     else:
-                        ew, gs_eff, gm_eff, is_zero = resolve_entry_gates(
-                            self._dsv41_loop_entries, p, active_depth, bundle.passes
-                        )
+                        if use_per_token_ctrl and bundle.horizon_cond and row_target_depth is not None:
+                            ew, gs_eff, gm_eff, is_zero = resolve_entry_gates_per_token(
+                                self._dsv41_loop_entries, p, row_target_depth, bundle.passes, n_core_tok
+                            )
+                        else:
+                            ew, gs_eff, gm_eff, is_zero = resolve_entry_gates(
+                                self._dsv41_loop_entries, p, active_depth, bundle.passes
+                            )
                         if is_zero:
-                            pass_in = anchor_h
+                            pass_in = anchor_h.clone() if p + 1 < active_depth else anchor_h
                         else:
                             assert s_curr is not None
                             pass_in = entry_apply(
@@ -1148,11 +1262,11 @@ def register_sm121(cfg: Any, bundle: Any) -> None:
                             s_next=s_next,
                             s_pre_next=s_pre_curr,
                             row_target_depth=row_target_depth,
-                            halt_head=halt_head,
+                            halt_head=step_halt_head,
                             row_halt_threshold=row_halt_thr,
                         )
                         if (
-                            halt_head is not None
+                            step_halt_head is not None
                             and cfg.halt_early_exit
                             and not is_capturing
                             and (p + 1) < active_depth
@@ -1163,8 +1277,9 @@ def register_sm121(cfg: Any, bundle: Any) -> None:
                     # Post-pass paged SWA KV mirror: guarantees ZERO unwritten SWA slots across BOTH
                     # FAST_T1 / depth<cfg.depth (covering fused `attention_front` & `insert_context_kv`)
                     # AND eager `halt_early_exit` breaks at p=0 or p=1!
-                    if cfg.phase_gate_swa_mirror and (p + 1) < cfg.depth and (early_break or p == active_depth - 1):
-                        skipped_passes = tuple(range(p + 1, cfg.depth))
+                    max_swa_depth = 1 if effective_control else cfg.depth
+                    if cfg.phase_gate_swa_mirror and (p + 1) < max_swa_depth and (early_break or p == active_depth - 1):
+                        skipped_passes = tuple(range(p + 1, max_swa_depth))
                         for lid in range(bundle.core_start, bundle.core_end):
                             mirror_swa_pass_kv(self.layers[lid], p, skipped_passes, n_core_tok)
 
@@ -1185,13 +1300,13 @@ def register_sm121(cfg: Any, bundle: Any) -> None:
                     row_cd_omega=row_cd_omega,
                     row_cd_use_first=row_cd_use_first,
                 )
-                if tracker is not None:
+                if tracker is not None and not decoder_compacted:
                     tracker.row_coda_lora_mask[:n_core_tok].copy_(coda_row_mask)
                     coda_row_mask = tracker.row_coda_lora_mask
             else:
                 coda_in = s_curr
                 coda_pre = s_pre_curr
-                if active_depth >= 2 and cfg.cd_omega != 0.0:
+                if active_depth >= 2 and cfg.cd_omega != 0.0 and not effective_control:
                     ref = s_prev if cfg.cd_ref == "prev" else s_first
                     assert ref is not None
                     coda_in = loop_cd(s_curr, ref, cfg.cd_omega)
@@ -1332,7 +1447,9 @@ def register_sm121(cfg: Any, bundle: Any) -> None:
     sm121_mod.DeepseekV41LLMForCausalLM.process_weights_after_loading = patched_process_weights
 
     # Upgrade A & C runtime hooks: DeepseekV41ModelState phase/override tracking + Dual-Depth CUDA Graphs
-    if (cfg.phase_gate or cfg.dynamic_depth or bundle.halt_head is not None) and not cfg.zero:
+    halt_runtime_active = bundle.halt_head is not None and (cfg.halt_threshold > 0.0 or cfg.dynamic_depth)
+    effective_ctrl_init = (bundle.control or cfg.control_t1) and not cfg.disable_lora
+    if (cfg.phase_gate or cfg.dynamic_depth or halt_runtime_active) and not cfg.zero and not effective_ctrl_init:
         _install_sm121_state_and_graph_hooks(cfg, bundle, sm121_mod)
 
     logger.info("dsv41_loop SM121 TileLang hooks installed successfully.")
@@ -1397,7 +1514,7 @@ def _install_sm121_state_and_graph_hooks(cfg: Any, bundle: Any, sm121_mod: Any) 
                 else None
             )
             tracker = PhaseGateTracker(
-                max_num_tokens=int(getattr(self, "max_num_tokens", 8192)),
+                max_num_tokens=resolve_tracker_max_tokens(self, vllm_config),
                 server_max_depth=cfg.depth,
                 default_cd_omega=cfg.cd_omega,
                 default_cd_ref=cfg.cd_ref,
@@ -1482,6 +1599,10 @@ def _install_sm121_state_and_graph_hooks(cfg: Any, bundle: Any, sm121_mod: Any) 
                 disp.capture_extra_depths(self, orig_capture, loop_models, *args, **kwargs)
                 self._dsv41_graph_dispatcher = disp
                 self._dsv41_loop_models = loop_models
+                for m in loop_models:
+                    tr: PhaseGateTracker | None = getattr(m, "_dsv41_phase_tracker", None)
+                    if tr is not None:
+                        tr.mark_graphs_captured()
             return res
 
         def patched_run_fullgraph(self: Any, batch_desc: Any, *args: Any, **kwargs: Any) -> Any:

@@ -195,6 +195,19 @@ class StepLoopPlan:
     needs_swa_mirror: bool
     num_tokens: int
     num_tokens_padded: int
+    any_halt_active: bool = False
+
+
+def resolve_tracker_max_tokens(state_obj: Any, vllm_config: Any) -> int:
+    """Compute a safe upper-bound token capacity before CUDA graph capture so persistent
+    `PhaseGateTracker.row_*` tensors never reallocate after graph capture."""
+    cands = [
+        8192,
+        int(getattr(state_obj, "max_num_tokens", 0) or 0),
+        int(getattr(getattr(vllm_config, "scheduler_config", None), "max_num_batched_tokens", 0) or 0),
+        int(getattr(getattr(vllm_config, "model_config", None), "max_model_len", 0) or 0),
+    ]
+    return max(cands) + 1024
 
 
 @dataclass
@@ -322,6 +335,7 @@ class PhaseGateTracker:
 
         self._reqs: dict[str, _ReqPhaseRecord] = {}
         self.last_plan: StepLoopPlan | None = None
+        self._graphs_captured: bool = False
 
         # Persistent buffers captured once by CUDA graphs and refilled in place on replay.
         self.row_in_think = torch.ones(self.max_num_tokens, dtype=torch.bool, device=self.device)
@@ -349,9 +363,19 @@ class PhaseGateTracker:
             self.max_num_tokens, dtype=torch.float32, device=self.device
         )
 
+    def mark_graphs_captured(self) -> None:
+        """Freeze persistent buffer addresses once CUDA graphs have captured pointers to `row_*`."""
+        self._graphs_captured = True
+
     def _ensure_capacity(self, num_tokens: int) -> None:
         if num_tokens <= self.max_num_tokens:
             return
+        if self._graphs_captured:
+            raise RuntimeError(
+                f"dsv41_loop PhaseGateTracker received num_tokens={num_tokens} > captured buffer "
+                f"capacity max_num_tokens={self.max_num_tokens} after CUDA graph capture; "
+                f"reallocating would invalidate captured graph pointers."
+            )
         self.max_num_tokens = max(num_tokens, self.max_num_tokens * 2)
         self.row_in_think = torch.ones(self.max_num_tokens, dtype=torch.bool, device=self.device)
         self.row_target_depth = torch.full(
@@ -496,7 +520,7 @@ class PhaseGateTracker:
 
         raw_target = max(0, int(num_computed_tokens))
         lag = max(0, int(optimistic_lag))
-        if rec.prompt_len > 0 and raw_target >= rec.prompt_len:
+        if raw_target >= rec.prompt_len:
             safe_target = max(rec.prompt_len, raw_target - lag)
         else:
             safe_target = raw_target
@@ -589,6 +613,16 @@ class PhaseGateTracker:
         )
         self.row_halt_threshold[:num_tokens].fill_(init_ht)
         self.row_coda_lora_mask[:num_tokens].fill_(1.0 if d > 1 else 0.0)
+        any_halt = bool(
+            d >= 2
+            and (
+                self.allow_dynamic_override
+                or (
+                    self.default_halt_threshold is not None
+                    and float(self.default_halt_threshold) > 0.0
+                )
+            )
+        )
         plan = StepLoopPlan(
             step_max_depth=d,
             all_t1_bypass=(d <= 1),
@@ -596,6 +630,7 @@ class PhaseGateTracker:
             needs_swa_mirror=(self.swa_mirror and d < self.server_max_depth),
             num_tokens=num_tokens,
             num_tokens_padded=num_tokens,
+            any_halt_active=any_halt,
         )
         self.last_plan = plan
         return plan
@@ -613,28 +648,7 @@ class PhaseGateTracker:
         num_draft_tokens_per_req: Sequence[int] | np.ndarray | None = None,
         async_spec_lag_extra: int = 1,
     ) -> StepLoopPlan:
-        """Compute `StepLoopPlan` and update persistent per-token buffers in place.
-
-        Args:
-            req_ids: Active request IDs in batch order (`len == num_reqs`).
-            query_start_loc: Length `num_reqs + 1` prefix sums of scheduled rows per request.
-            step_token_ids: Optional CPU step token IDs `[num_tokens]`. In live vLLM v2
-                `InputBatch` (`input_batch.py:62-115`), `input_ids` lives on GPU only so
-                `step_token_ids` is `None`: prefill chunks are scanned directly from CPU
-                `rec.prefill_tokens[start:stop]`, and decode steps sync from host UVA
-                `all_token_ids._uva_buf.np` with speculative lag & rewind protection!
-            is_prefilling: Optional length-`num_reqs` bool flags indicating prefill chunks.
-            num_tokens_padded: Padded token count for CUDA graph bucket (`>= num_tokens`).
-            committed_history_by_req: Optional `{req_id: (all_token_ids_row, num_computed_tokens)}`
-                used to sync `committed_in_think` before scanning step rows.
-            num_computed_prefill_tokens: Optional length-`num_reqs` CPU prefill offsets
-                (`input_batch.num_computed_prefill_tokens_np`) for chunked prefill slicing.
-            num_draft_tokens_per_req: Optional length-`num_reqs` speculative draft counts
-                (`input_batch.num_draft_tokens_per_req`) used to clamp optimistic
-                `num_computed_tokens_np` overshoot during decode.
-            async_spec_lag_extra: Extra 1-step margin added to `num_draft_tokens` when
-                speculative decoding is active under `--async-scheduling` (default `1`).
-        """
+        """Compute `StepLoopPlan` and update persistent per-token buffers in place."""
         num_reqs = len(req_ids)
         num_tokens = int(query_start_loc[num_reqs]) if num_reqs > 0 else 0
         padded = max(num_tokens, int(num_tokens_padded or num_tokens))
@@ -656,16 +670,35 @@ class PhaseGateTracker:
         step_max_depth = 1
         step_min_depth = self.server_max_depth
         any_phase_gated = False
+        any_halt_active = False
 
         for r, req_id in enumerate(req_ids):
             q0 = int(query_start_loc[r])
             q1 = int(query_start_loc[r + 1])
             q_len = q1 - q0
-            req_prefill = bool(is_prefilling[r]) if is_prefilling is not None else False
-            n_draft = int(num_draft_tokens_per_req[r]) if num_draft_tokens_per_req is not None else 0
-            opt_lag = (n_draft + max(0, int(async_spec_lag_extra))) if (not req_prefill and n_draft > 0) else 0
-
             rec = self._reqs.get(req_id)
+            if is_prefilling is not None:
+                req_prefill = bool(is_prefilling[r])
+            elif step_ids_list is None and rec is not None and rec.prompt_len > 0:
+                if num_computed_prefill_tokens is not None:
+                    comp_pre = int(num_computed_prefill_tokens[r])
+                elif committed_history_by_req is not None and req_id in committed_history_by_req:
+                    comp_pre = int(committed_history_by_req[req_id][1])
+                else:
+                    comp_pre = rec.committed_len
+                req_prefill = comp_pre < rec.prompt_len
+            else:
+                req_prefill = False
+            if num_draft_tokens_per_req is not None:
+                n_draft = max(0, int(num_draft_tokens_per_req[r]))
+            elif not req_prefill:
+                n_draft = max(0, q_len - 1)
+            else:
+                n_draft = 0
+            # Apply conservative 1-step async lag on ALL decode steps (even when n_draft == 0)
+            # so `--async-scheduling` optimistic `num_computed_tokens_np` never reads stale/unwritten UVA slots!
+            opt_lag = (n_draft + max(0, int(async_spec_lag_extra))) if not req_prefill else 0
+
             if rec is None:
                 ctrl = RequestLoopControl(
                     depth=self.server_max_depth,
@@ -745,6 +778,7 @@ class PhaseGateTracker:
                 if ctrl.halt_threshold is None
                 else float(ctrl.halt_threshold)
             )
+            req_has_halt = ctrl.halt_threshold is not None and float(ctrl.halt_threshold) > 0.0
             req_use_first = ctrl.cd_ref == "first"
 
             for local_i, row_idx in enumerate(range(q0, q1)):
@@ -764,6 +798,8 @@ class PhaseGateTracker:
                 omega_host[row_idx] = ctrl.cd_omega if eff_depth >= 2 else 0.0
                 use_first_host[row_idx] = req_use_first
                 halt_thr_host[row_idx] = req_ht if eff_depth >= 2 else HALT_DISABLED_THRESHOLD
+                if eff_depth >= 2 and req_has_halt:
+                    any_halt_active = True
                 if eff_depth > step_max_depth:
                     step_max_depth = eff_depth
                 if eff_depth < step_min_depth:
@@ -772,28 +808,49 @@ class PhaseGateTracker:
         if num_tokens == 0:
             step_min_depth = 1
 
-        # Copy in place into persistent buffers (zero reallocation, CUDA-graph replay safe).
-        if padded > 0:
-            self.row_in_think[:padded].copy_(
-                torch.tensor(in_think_host, dtype=torch.bool, device=self.device)
-            )
-            self.row_target_depth[:padded].copy_(
-                torch.tensor(depth_host, dtype=torch.int32, device=self.device)
-            )
-            self.row_cd_omega[:padded].copy_(
-                torch.tensor(omega_host, dtype=torch.float32, device=self.device)
-            )
-            self.row_cd_use_first[:padded].copy_(
-                torch.tensor(use_first_host, dtype=torch.bool, device=self.device)
-            )
-            self.row_halt_threshold[:padded].copy_(
-                torch.tensor(halt_thr_host, dtype=torch.float32, device=self.device)
-            )
-            self.row_coda_lora_mask[:padded].copy_(
-                (self.row_target_depth[:padded] > 1).to(torch.float32)
-            )
-
         all_t1 = step_max_depth <= 1
+
+        # Update persistent buffers in place (zero reallocation, CUDA-graph replay safe).
+        if padded > 0:
+            if all_t1:
+                # Homogeneous T=1 fast path: avoid 6 host tensor allocations & H2D copies!
+                if any(in_think_host):
+                    self.row_in_think[:padded].copy_(
+                        torch.tensor(in_think_host, dtype=torch.bool, device=self.device)
+                    )
+                else:
+                    self.row_in_think[:padded].fill_(False)
+                self.row_target_depth[:padded].fill_(1)
+                self.row_cd_omega[:padded].fill_(0.0)
+                first0 = use_first_host[0]
+                if all(x == first0 for x in use_first_host):
+                    self.row_cd_use_first[:padded].fill_(first0)
+                else:
+                    self.row_cd_use_first[:padded].copy_(
+                        torch.tensor(use_first_host, dtype=torch.bool, device=self.device)
+                    )
+                self.row_halt_threshold[:padded].fill_(HALT_DISABLED_THRESHOLD)
+                self.row_coda_lora_mask[:padded].fill_(0.0)
+            else:
+                self.row_in_think[:padded].copy_(
+                    torch.tensor(in_think_host, dtype=torch.bool, device=self.device)
+                )
+                self.row_target_depth[:padded].copy_(
+                    torch.tensor(depth_host, dtype=torch.int32, device=self.device)
+                )
+                self.row_cd_omega[:padded].copy_(
+                    torch.tensor(omega_host, dtype=torch.float32, device=self.device)
+                )
+                self.row_cd_use_first[:padded].copy_(
+                    torch.tensor(use_first_host, dtype=torch.bool, device=self.device)
+                )
+                self.row_halt_threshold[:padded].copy_(
+                    torch.tensor(halt_thr_host, dtype=torch.float32, device=self.device)
+                )
+                self.row_coda_lora_mask[:padded].copy_(
+                    (self.row_target_depth[:padded] > 1).to(torch.float32)
+                )
+
         is_mixed = (not all_t1) and (
             step_min_depth < step_max_depth
             or any_phase_gated
@@ -806,6 +863,7 @@ class PhaseGateTracker:
             needs_swa_mirror=(self.swa_mirror and step_max_depth < self.server_max_depth),
             num_tokens=num_tokens,
             num_tokens_padded=padded,
+            any_halt_active=any_halt_active,
         )
         self.last_plan = plan
         return plan
@@ -818,8 +876,11 @@ def track_new_request(tracker: PhaseGateTracker, req_index: int, new_req_data: A
     the whole engine, so whatever still gets here (a vLLM build without that hook) runs with the server defaults.
     """
     sampling = getattr(new_req_data, "sampling_params", None)
+    prefill_ids = getattr(new_req_data, "prefill_token_ids", None)
+    if prefill_ids is None:
+        prefill_ids = getattr(new_req_data, "prompt_token_ids", None)
     kwargs: dict[str, Any] = {
-        "prefill_token_ids": getattr(new_req_data, "prefill_token_ids", None),
+        "prefill_token_ids": prefill_ids,
         "num_computed_tokens": int(getattr(new_req_data, "num_computed_tokens", 0)),
     }
     try:

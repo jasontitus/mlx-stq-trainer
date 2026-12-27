@@ -218,7 +218,15 @@ start_server() {  # name, env...
     kill -0 $SPID 2>/dev/null || { log "server $name died"; tail -30 $W/serve_$name.log; return 1; }; sleep 1; done
   log "server $name: not ready in 1h"; return 1
 }
-stop_server() { [ -n "$SPID" ] && kill $SPID 2>/dev/null; wait $SPID 2>/dev/null; SPID=; sleep 5; }
+stop_server() {
+  if [ -n "$SPID" ] && kill -0 "$SPID" 2>/dev/null; then
+    kill "$SPID" 2>/dev/null
+    for _ in $(seq 1 30); do kill -0 "$SPID" 2>/dev/null || break; sleep 1; done
+    kill -0 "$SPID" 2>/dev/null && kill -KILL "$SPID" 2>/dev/null
+    wait "$SPID" 2>/dev/null
+  fi
+  SPID=; sleep 5
+}
 NLL="python $W/plugin/tools/vllm_nll.py"
 score_sets() {  # arm, spec
   for s in pilot-val evalset-code evalset-agent; do
@@ -244,7 +252,7 @@ score_sets stock "official $REPO@$REV via vllm 0.34 plugin, no export (stock), T
 # the GPUs idle); the launcher alerts on these lines and has its own deadline (SHIP_MAX_MIN, exit 86).
 wait_for_export() {
   local idle_t0= last_note=0 now ms=${MIN_S:-60}
-  while [ ! -f $X/READY ]; do
+  while [ ! -s "$X/READY" ]; do
     if [ -n "$CAL" ] && ! kill -0 $CAL 2>/dev/null; then log "stock calibration finished before the export arrived"; CAL=; fi
     if [ -z "$CAL" ]; then
       now=$(date +%s); [ -n "$idle_t0" ] || idle_t0=$now
@@ -262,13 +270,13 @@ log "P4 waiting for the export; stock LiveCodeBench calibration meanwhile (then 
 LCB vllm-stock 42 $R/lcb-stock-s42 > $W/lcb_stock.log 2>&1 & CAL=$!
 wait_for_export
 [ -z "$CAL" ] || { kill $CAL 2>/dev/null; wait $CAL 2>/dev/null; }
-EXP=$X/$(cat $X/READY)
+EXP="$X/$(head -n1 "$X/READY" | tr -d '\r')"
 log "export $EXP arrived"
 stop_server
 
 log "P5 loop server (T=2, LoopCD off) + held-out NLL + gate"
 # LoopCD OFF (2026-11-28 design review: at T=2 ref=first it extrapolates the adapter, not the loop, and hurt thinking)
-start_server loop VLLM_LOOPED_DSV41_EXPORT=$EXP VLLM_LOOPED_DSV41_DEPTH=2 || finish 6
+start_server loop "VLLM_LOOPED_DSV41_EXPORT=$EXP" VLLM_LOOPED_DSV41_DEPTH=2 || finish 6
 grep -m1 "looped DSV4.1" $W/serve_loop.log || { log "loop not installed in the server"; finish 6; }
 score_sets loop "$EXP T=2 no LoopCD on official $REPO@$REV, TP4 eager"
 for s in pilot-val evalset-code evalset-agent; do
@@ -288,6 +296,8 @@ PY
 log "P6 LiveCodeBench hard80 x 4 seeds (loop)"
 pids=()
 for s in 42 43 44 45; do LCB loop-b $s $R/lcb-loop-s$s > $W/lcb_loop_s$s.log 2>&1 & pids+=($!); done
-for p in "${pids[@]}"; do wait $p; done
+p6_bad=0
+for p in "${pids[@]}"; do wait "$p" || p6_bad=1; done
 stop_server
+[ "$p6_bad" = 0 ] || { log "P6 LiveCodeBench seed failed"; finish 11; }
 finish 0

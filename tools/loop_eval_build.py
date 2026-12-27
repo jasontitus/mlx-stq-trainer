@@ -65,12 +65,23 @@ class Enc:
         p = Path(path)
         self.path = p / "tokenizer.json" if p.is_dir() else p
         self.tok = Tokenizer.from_file(str(self.path))
+        if callable(getattr(self.tok, "no_truncation", None)):
+            self.tok.no_truncation()
+        if callable(getattr(self.tok, "no_padding", None)):
+            self.tok.no_padding()
         self._fast = self.tok.compile() if callable(getattr(self.tok, "compile", None)) else self.tok
         self.eos = self.single(EOS)
         self.think_end = self.single(THINK_END)
+        self._bos = self.single(BOS)
+        self._user = self.single(USER)
+        self._assistant = self.single(ASSISTANT)
+        self._tenc = DT.TurnEncoder(self)
 
     def ids(self, text):
         return self._fast.encode(text, add_special_tokens=False).ids
+
+    def text_ids(self, text, origin="input"):
+        return self._tenc.encode_text(text, origin)
 
     def decode(self, ids, *, skip_special_tokens=False):
         runner = self._fast if hasattr(self._fast, "decode") else self.tok
@@ -84,7 +95,7 @@ class Enc:
 
     def prompt(self, content):
         """Chat-mode prompt through the opened assistant turn (the answer follows </think>)."""
-        ids = self.ids(BOS + USER + content + ASSISTANT + THINK_END)
+        ids = [self._bos, self._user, *self.text_ids(content, "input"), self._assistant, self.think_end]
         if ids[-1] != self.think_end:
             raise SystemExit("chat prompt does not end in </think>")
         return ids
@@ -121,7 +132,7 @@ def gsm8k_items(rows, enc, n, rng):
         if gold is None:
             continue
         p = enc.prompt(GSM8K_PROMPT.format(question=str(r["question"]).strip()))
-        a = enc.ids(gold)
+        a = enc.text_ids(gold, "assistant")
         pool.append({"kind": "greedy", "task": "gsm8k_direct", "gold_text": gold, "input_ids": p + a + [enc.eos],
                      "loss_start": len(p), "answer_tokens": len(a)})
     rng.shuffle(pool)
@@ -132,7 +143,7 @@ def nll_items(rows, enc, n, rng):
     pool = []
     for r in rows:
         p = enc.prompt(str(r["prompt"]))
-        a = enc.ids(str(r["response"]))
+        a = enc.text_ids(str(r["response"]), "assistant")
         if not a:
             continue
         pool.append({"kind": "nll", "task": r.get("task", "nll"), "input_ids": p + a + [enc.eos], "loss_start": len(p)})
@@ -147,13 +158,15 @@ def think_prefix_items(rows, enc, n, rng, prefix_tokens, skip):
     reasoning NLL."""
     import sys
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
-    from exl3_mlx.dsv41_chat import EFFORT, prompt_text
+    from exl3_mlx.dsv41_chat import EFFORT, SYSTEM, THINK_START, effort_line
+    head = enc.ids(BOS + SYSTEM + effort_line(EFFORT["max"]) + USER)
+    tail = enc.ids(ASSISTANT + THINK_START)
     pool = []
     for r in rows:
-        r_ids = enc.ids(str(r["reasoning"]))
+        r_ids = enc.text_ids(str(r["reasoning"]), "assistant")
         if len(r_ids) < prefix_tokens + 1024:  # the trace must continue well beyond the cut
             continue
-        p = enc.ids(prompt_text(str(r["prompt"]), thinking=True, effort=EFFORT["max"]))
+        p = head + enc.text_ids(str(r["prompt"]), "input") + tail
         pool.append({"kind": "stop", "task": r.get("task", "think_stop"), "input_ids": p + r_ids[:prefix_tokens],
                      "loss_start": len(p) + skip, "stop_id": enc.think_end, "src_id": r.get("src_id"),
                      "full_reasoning_tokens": len(r_ids)})

@@ -15,9 +15,14 @@ if _SRC_DIR not in sys.path:
 
 mx = pytest.importorskip("mlx.core", exc_type=ImportError)
 
-from exl3_mlx import block  # noqa: E402
+from exl3_mlx import ane_teacher, block  # noqa: E402
 from exl3_mlx import loop as LP  # noqa: E402
 from exl3_mlx import loop_sft as LS  # noqa: E402
+
+try:
+    ane_teacher._import_layerstream_ane()
+except ImportError:
+    pytest.skip("requires Apple Silicon layerstream.ane package", allow_module_level=True)
 
 
 @pytest.fixture(autouse=True)

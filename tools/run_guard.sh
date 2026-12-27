@@ -25,7 +25,7 @@ say() { echo "$(date '+%F %T') $*"; }
 term() {
   $EXEC /bin/bash -s <<EOF 2>/dev/null
 live() { kill -0 \$1 2>/dev/null || return 1; s="\$(ps -o stat= -p \$1 2>/dev/null)"; [ "\${s#Z}" = "\$s" ]; }  # no zombie
-trainer() { live $TP || return 1; case "\$(ps -o command= -p $TP 2>/dev/null)" in ''|*r0_train.py*) return 0 ;; esac; return 1; }
+trainer() { live $TP || return 1; case "\$(ps -o command= -p $TP 2>/dev/null)" in ''|*r0_train.py*|*loop_sft_train.py*) return 0 ;; esac; return 1; }
 run() { if [ -n "$TP" ]; then trainer; else live $WRAP; fi; }
 # after an outage the wrapper's pid can belong to anything: it is the wrapper only while the trainer descends from it
 wrapper() {
@@ -59,7 +59,7 @@ stop_run() {
     sleep "${GUARD_STOP_RETRY_S:-10}"
   done
 }
-# --- attach: the trainer is a descendant of the wrapper running r0_train.py
+# --- attach: the trainer is a descendant of the wrapper running r0_train.py or loop_sft_train.py
 resolve() {
   $EXEC /bin/bash -s <<EOF 2>/dev/null
 kill -0 $WRAP 2>/dev/null || { echo WRAPGONE; exit 0; }
@@ -72,7 +72,7 @@ while [ -n "\$todo" ]; do
   todo="\$nxt"
 done
 for c in \$seen; do
-  if ps -o command= -p \$c 2>/dev/null | grep -q 'r0_train\.py'; then
+  if ps -o command= -p \$c 2>/dev/null | grep -qE '(r0_train|loop_sft_train)\.py'; then
     case "\$(ps -o comm= -p \$c 2>/dev/null)" in *[Pp]ython*|*Python*) echo \$c; exit 0 ;; esac
   fi
 done
@@ -103,15 +103,25 @@ rss=\$(ps -o rss= -p $TP | awk '{print int(\$1/1024)}')
 [ -n "\$rss" ] || kill -0 $TP 2>/dev/null || { echo GONE; exit 0; }  # it ended just now
 sw=\$(sysctl -n vm.swapusage 2>/dev/null | awk '{gsub("M","",\$6); print int(\$6)}')
 pl=\$(sysctl -n kern.memorystatus_vm_pressure_level 2>/dev/null || echo 0)
-fr=\$(df -g "$RUNDIR" 2>/dev/null | tail -1 | awk '{print \$4}')
+rdir="$RUNDIR"; case "\$rdir" in "~/"*) rdir="\$HOME/\${rdir#\~/}" ;; esac
+fr=\$(df -g "\$rdir" 2>/dev/null | tail -1 | awk '{print \$4}')
 st=\$($PY - "$RUNDIR" "$REF" <<'PY'
-import json, sys
-run, ref = sys.argv[1], sys.argv[2]
+import json, os, sys
+run, ref = os.path.expanduser(sys.argv[1]), (os.path.expanduser(sys.argv[2]) if sys.argv[2] != "-" else "-")
 R = json.load(open(ref)) if ref != "-" else {}
 steps = []
 try:
-    for l in open(run + "/log.jsonl"):
-        e = json.loads(l)
+    with open(run + "/log.jsonl") as fh:
+        lines = fh.readlines()
+    for idx, l in enumerate(lines):
+        if not l.strip():
+            continue
+        try:
+            e = json.loads(l)
+        except json.JSONDecodeError:
+            if idx == len(lines) - 1 and not l.endswith("\n"):
+                continue
+            raise
         if e.get("event") == "step":
             steps.append((e["step"], float(e.get("t_step_s", 0.0))))
 except FileNotFoundError:

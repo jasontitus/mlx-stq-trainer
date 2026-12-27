@@ -1918,17 +1918,32 @@ def _main(argv=None):
             power.recharge_pause(log)  # on AC with a low battery: wait for the charger to catch up (GPU idle)
         pwr = None if a.no_power_check else power.midrun()
         if pwr:
-            d = R0.save_ckpt(out, step, lora, opt, dict({"step": step, "power_stop": pwr},
-                                                         **({} if a.lora_round == "trainer" else {"lora_round": a.lora_round})),
-                             ck_args, base_identity)
-            if loop is not None:
-                LP.save_loop(d / "loop", lspec, loop, training={"step": step, "run": str(out)})
+            d = R0.save_ckpt(
+                out,
+                step,
+                lora,
+                opt,
+                dict({"step": step, "power_stop": pwr},
+                     **({} if a.lora_round == "trainer" else {"lora_round": a.lora_round})),
+                ck_args,
+                base_identity,
+                extra_fn=(None if loop is None else lambda td: LP.save_loop(td / "loop", lspec, loop,
+                                                                            training={"step": step, "run": str(out)})),
+            )
             log({"event": "power_stop", "step": step, "reason": pwr, "ckpt": str(d)})
             raise SystemExit(f"power stop: {pwr}")
         if step in ckpt_steps or step == steps_total:
-            d = R0.save_ckpt(out, step, lora, opt, dict(step=step, epoch=epoch, **ck_state), ck_args, base_identity)
-            if loop is not None:
-                LP.save_loop(d / "loop", lspec, loop, training={"step": step, "run": str(out)})
+            d = R0.save_ckpt(
+                out,
+                step,
+                lora,
+                opt,
+                dict(step=step, epoch=epoch, **ck_state),
+                ck_args,
+                base_identity,
+                extra_fn=(None if loop is None else lambda td: LP.save_loop(td / "loop", lspec, loop,
+                                                                            training={"step": step, "run": str(out)})),
+            )
             if rt and not (step in read_steps or step == steps_total):
                 continue  # RT: half-epoch ckpts are saved, not read
             if a.offpath_reads:
@@ -1940,7 +1955,9 @@ def _main(argv=None):
                 drift[step] = rd["drift"]
             (out / f"heldout-step-{step:06d}.json").write_text(json.dumps(rd, indent=1, default=float))
             log(dict(read_log_record(rd), ckpt=str(d)))
-    jd = out / "ckpt" / f"step-{step:06d}"
+    js_b20 = judged if (not rt and mode == "FULL" and judged is not None) else step
+    base_b20 = out if ((out / "ckpt" / f"step-{js_b20:06d}").exists() or not a.resume) else Path(a.resume_run)
+    jd = base_b20 / "ckpt" / f"step-{js_b20:06d}"
     if rt and mode == "FULL":
         js, label, why = rt_judged(drift, e1, e2)
         base = out if ((out / "ckpt" / f"step-{js:06d}").exists() or not a.resume) else Path(a.resume_run)

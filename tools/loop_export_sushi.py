@@ -65,6 +65,7 @@ def _lora_round(loop_dir, cfg):
 
 def _zeroed(loop):
     out = dict(LP.zero_loop(loop))
+    out.pop("entry_horizon", None)
     for part in ("core_lora", "coda_lora"):
         out[part] = {L: {s: (a, b * 0) for s, (a, b) in d.items()} for L, d in loop[part].items()}
     return out
@@ -75,7 +76,22 @@ def entry_tensors(loop):
     for q, e in loop["entry"].items():
         for k in ENTRY_KEYS:
             out[f"entry.p{int(q)}.{k}"] = np.array(e[k], np.float32)
+    for key, h in (loop.get("entry_horizon") or {}).items():
+        tag = f"p{int(key[0])}_r{int(key[1])}" if isinstance(key, tuple) else str(key)
+        for k in ("gs", "gm"):
+            out[f"entry.horizon.{tag}.{k}"] = np.array(h[k], np.float32)
     return out
+
+
+def _pass_is_zero(loop, q: int) -> bool:
+    if not LP.entry_is_zero(loop["entry"][q]):
+        return False
+    for key, h in (loop.get("entry_horizon") or {}).items():
+        hq = int(key[0]) if isinstance(key, tuple) else int(str(key).split("_r", 1)[0][1:])
+        if hq == int(q):
+            if np.any(np.asarray(h["gs"], np.float32) != 0) or np.any(np.asarray(h["gm"], np.float32) != 0):
+                return False
+    return True
 
 
 def export(src, out, *, base_identity=None, zero=False):
@@ -116,6 +132,7 @@ def export(src, out, *, base_identity=None, zero=False):
         parts[part] = {"layers": c["adapter_layers"], "adapter_sha256": c["adapter_sha256"],
                        "targets": c.get("targets", ["wo_b", "wq_a"])}
     coda = sorted(int(L) for L in loop["coda_lora"]) if loop.get("coda_lora") else []
+    has_horizon = bool(loop.get("entry_horizon"))
     meta = {
         "format": FORMAT,
         "core": [int(spec.core_start), int(spec.core_end)],
@@ -129,12 +146,14 @@ def export(src, out, *, base_identity=None, zero=False):
         "lora_round": _lora_round(loop_dir, cfg),
         "control": control,
         "delta_rms_match": bool(spec.delta_rms_match),
-        "zero_gates": {f"p{q}": LP.entry_is_zero(e) for q, e in sorted(loop["entry"].items())},
+        "zero_gates": {f"p{q}": _pass_is_zero(loop, q) for q in sorted(loop["entry"])},
         "entry_sha256": entry_sha,
         "adapters": parts,
         "entry": cfg.get("entry"),
         "source": training,
     }
+    if has_horizon and not zero:
+        meta["horizon_cond"] = True
     if spec.coda_lora_layers is not None:
         meta["coda_lora_layers"] = int(spec.coda_lora_layers)
     (out / "loop.json").write_text(json.dumps(meta, indent=2) + "\n")
@@ -156,8 +175,31 @@ def check(out):
     for q in range(1, meta["passes"]):
         want |= {f"entry.p{q}.gs": (hc, D), f"entry.p{q}.gm": (hc, D), f"entry.p{q}.a": (2 * D, r),
                  f"entry.p{q}.b": (r, D)}
-    if set(et) != set(want) or any(tuple(et[k].shape) != s for k, s in want.items()):
+    extra = set(et) - set(want)
+    if extra:
+        for k in sorted(extra):
+            parts = k.split(".")
+            if (
+                len(parts) != 4
+                or parts[0] != "entry"
+                or parts[1] != "horizon"
+                or parts[3] not in ("gs", "gm")
+                or "_r" not in parts[2]
+                or not parts[2].startswith("p")
+            ):
+                raise ValueError(f"{out}: unexpected entry tensor key {k!r}")
+            q_s, rem_s = parts[2][1:].split("_r", 1)
+            if not (q_s.isdigit() and rem_s.isdigit() and 1 <= int(q_s) < meta["passes"]):
+                raise ValueError(f"{out}: invalid horizon entry key {k!r}")
+            mate = f"entry.horizon.{parts[2]}.{'gm' if parts[3] == 'gs' else 'gs'}"
+            if mate not in et or tuple(et[k].shape) not in ((hc, 1), (hc, D)):
+                raise ValueError(f"{out}: invalid horizon entry shape or missing pair for {k!r}")
+    if not set(want).issubset(set(et)) or any(tuple(et[k].shape) != s for k, s in want.items()):
         raise ValueError(f"{out}: entry tensors {sorted(et)} do not match passes {meta['passes']}, D {D}, rank {r}")
+    if meta.get("horizon_cond") and not extra:
+        raise ValueError(f"{out}: horizon_cond=True in loop.json without entry.horizon.* tensors")
+    if extra and not meta.get("horizon_cond"):
+        raise ValueError(f"{out}: entry.horizon.* tensors present without horizon_cond=True in loop.json")
     if not all(np.isfinite(v).all() for v in et.values()):
         raise ValueError(f"{out}: entry tensors must be finite")
     for part, info in meta["adapters"].items():

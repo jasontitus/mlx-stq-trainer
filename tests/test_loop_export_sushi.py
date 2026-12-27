@@ -188,3 +188,26 @@ def test_dump_logits_batches_rows_and_dumps_loopcd_beside_each_depth(tmp_path, m
     assert all((tmp_path / "one" / "T2" / f"r{k}.f32").read_bytes() != (tmp_path / "one" / "T2cd" / f"r{k}.f32").read_bytes()
                for k in range(3))
     assert json.loads((tmp_path / "one" / "meta.json").read_text())["loop_cd"] == {"omega": 0.25, "ref": "first"}
+
+
+def test_export_horizon_cond_round_trips_and_zero_drops_horizon_tensors(tmp_path):
+    m = _model(core=(22, 24), passes=3, mode="stem")
+    spec = dataclasses.replace(m.spec, horizon_cond=True)
+    loop = _open(m.new_loop(), np.random.default_rng(7))
+    hc, hidden = _np(loop["entry"][1]["gs"]).shape
+    loop["entry_horizon"] = {
+        (1, 0): {"gs": mx.ones((hc, 1), dtype=mx.float32) * 0.2, "gm": mx.ones((hc, 1), dtype=mx.float32) * 0.1},
+        (1, 1): {"gs": mx.ones((hc, hidden), dtype=mx.float32) * 0.3, "gm": mx.ones((hc, hidden), dtype=mx.float32) * 0.4},
+    }
+    ckpt = tmp_path / "hckpt" / "step-000005"
+    ckpt.mkdir(parents=True)
+    LP.save_loop(ckpt / "loop", spec, loop, training={"step": 5, "cfg": {"scale": 2.0}})
+    meta = X.export(ckpt, tmp_path / "hout")
+    assert meta.get("horizon_cond") is True and meta["zero_gates"]["p1"] is False
+    et = T.load_tensors(tmp_path / "hout" / "entry.safetensors")
+    assert "entry.horizon.p1_r0.gs" in et and "entry.horizon.p1_r1.gm" in et
+
+    meta_z = X.export(ckpt, tmp_path / "hout_zero", zero=True)
+    assert "horizon_cond" not in meta_z and all(meta_z["zero_gates"].values())
+    etz = T.load_tensors(tmp_path / "hout_zero" / "entry.safetensors")
+    assert not any(k.startswith("entry.horizon.") for k in etz)

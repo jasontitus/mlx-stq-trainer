@@ -137,6 +137,8 @@ def lora_addmm(
     x: torch.Tensor,
     a: torch.Tensor,
     b_scaled: torch.Tensor,
+    *,
+    lora_round: str = "trainer",
 ) -> torch.Tensor:
     """Fast Tensor-Core `base + (x @ a) @ b_scaled` with pre-folded scale, zero `.clone()`, and zero fp32 casts.
 
@@ -163,6 +165,8 @@ def lora_addmm(
     delta = torch.mm(mid, b_scaled).view(base.shape)
     if delta.dtype == base.dtype:
         return base + delta
+    if lora_round == "sushi":
+        return base + delta.to(base.dtype)
     return (base.to(torch.float32) + delta.to(torch.float32)).to(base.dtype)
 
 
@@ -185,6 +189,8 @@ def grouped_wo_a_lora_add(
     x_groups: torch.Tensor,
     a_groups: torch.Tensor,
     b_scaled_groups: torch.Tensor,
+    *,
+    lora_round: str = "trainer",
 ) -> torch.Tensor:
     """Fast Tensor-Core `z + bmm(bmm(x_groups^T, a_groups), b_scaled_groups)^T` with pre-folded scale."""
     if z.numel() == 0:
@@ -192,7 +198,9 @@ def grouped_wo_a_lora_add(
     xg = x_groups if x_groups.dtype == a_groups.dtype else x_groups.to(a_groups.dtype)
     mid = torch.bmm(xg.transpose(0, 1), a_groups)
     d = torch.bmm(mid, b_scaled_groups).transpose(0, 1)
-    return z + (d if d.dtype == z.dtype else d.to(z.dtype))
+    if d.dtype == z.dtype or lora_round == "sushi":
+        return z + (d if d.dtype == z.dtype else d.to(z.dtype))
+    return (z.to(torch.float32) + d.to(torch.float32)).to(z.dtype)
 
 
 def pad_and_slice_column(
@@ -200,18 +208,23 @@ def pad_and_slice_column(
     tp_rank: int,
     tp_size: int,
     partition_size: int,
+    partition_sizes: list[int] | tuple[int, ...] | None = None,
 ) -> torch.Tensor:
-    """Zero-pad `b: [r, out_total]` to `tp_size * partition_size` then slice rank's shard."""
-    total_padded = tp_size * partition_size
+    """Zero-pad `b: [r, out_total]` to total partition width then slice rank's shard."""
+    sizes = [int(s) for s in partition_sizes] if partition_sizes is not None else [int(partition_size)] * tp_size
+    if len(sizes) != tp_size:
+        raise ValueError(f"partition_sizes len {len(sizes)} != tp_size {tp_size}")
+    total_padded = sum(sizes)
     if b.shape[1] > total_padded:
         raise ValueError(
-            f"column LoRA B out_dim={b.shape[1]} exceeds tp_size*partition_size={total_padded}"
+            f"column LoRA B out_dim={b.shape[1]} exceeds sum(partition_sizes)={total_padded}"
         )
     if b.shape[1] < total_padded:
         pad = b.new_zeros((b.shape[0], total_padded - b.shape[1]))
         b = torch.cat((b, pad), dim=1)
-    start = tp_rank * partition_size
-    return b[:, start : start + partition_size].contiguous()
+    start = sum(sizes[:tp_rank])
+    width = sizes[tp_rank]
+    return b[:, start : start + width].contiguous()
 
 
 def pad_and_slice_row(
@@ -219,18 +232,23 @@ def pad_and_slice_row(
     tp_rank: int,
     tp_size: int,
     partition_size: int,
+    partition_sizes: list[int] | tuple[int, ...] | None = None,
 ) -> torch.Tensor:
-    """Zero-pad `a: [in_total, r]` to `tp_size * partition_size` then slice rank's shard."""
-    total_padded = tp_size * partition_size
+    """Zero-pad `a: [in_total, r]` to total partition width then slice rank's shard."""
+    sizes = [int(s) for s in partition_sizes] if partition_sizes is not None else [int(partition_size)] * tp_size
+    if len(sizes) != tp_size:
+        raise ValueError(f"partition_sizes len {len(sizes)} != tp_size {tp_size}")
+    total_padded = sum(sizes)
     if a.shape[0] > total_padded:
         raise ValueError(
-            f"row LoRA A in_dim={a.shape[0]} exceeds tp_size*partition_size={total_padded}"
+            f"row LoRA A in_dim={a.shape[0]} exceeds sum(partition_sizes)={total_padded}"
         )
     if a.shape[0] < total_padded:
         pad = a.new_zeros((total_padded - a.shape[0], a.shape[1]))
         a = torch.cat((a, pad), dim=0)
-    start = tp_rank * partition_size
-    return a[start : start + partition_size, :].contiguous()
+    start = sum(sizes[:tp_rank])
+    width = sizes[tp_rank]
+    return a[start : start + width, :].contiguous()
 
 
 @dataclass
@@ -328,6 +346,7 @@ class LoopAdapterBundle:
     core_lora: dict[int, LayerLoRA]            # layer_id -> LayerLoRA
     coda_lora: dict[int, LayerLoRA]            # layer_id -> LayerLoRA
     delta_rms_match: bool = False
+    lora_round: str = "trainer"
 
     def entry_for_pass(self, pass_idx: int) -> WorkspaceEntryWeights:
         """Clamp `pass_idx >= passes` to `passes - 1` (depth extrapolation)."""
@@ -378,14 +397,37 @@ class LoopAdapterBundle:
             core_lora={L: z_layer(v) for L, v in self.core_lora.items()},
             coda_lora={L: z_layer(v) for L, v in self.coda_lora.items()},
             delta_rms_match=self.delta_rms_match,
+            lora_round=self.lora_round,
         )
+
+
+def _file_sha256(path: Path) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _require_finite(name: str, t: torch.Tensor) -> torch.Tensor:
+    if not bool(torch.isfinite(t).all()):
+        raise ValueError(f"{name}: non-finite values in loaded tensor")
+    return t
+
+
+def _validate_lora_round(lora_round: str) -> str:
+    if lora_round not in ("trainer", "sushi"):
+        raise ValueError(f"unsupported lora_round {lora_round!r}; expected 'trainer' or 'sushi'")
+    return lora_round
 
 
 def _extract_layer_lora_from_loop_tensors(
     tensors: dict[str, torch.Tensor],
     part: str,
     layer_ids: list[int],
-    n_groups: int = 8,
+    consumed: set[str] | None = None,
 ) -> dict[int, LayerLoRA]:
     out: dict[int, LayerLoRA] = {}
     for layer_id in layer_ids:
@@ -401,21 +443,40 @@ def _extract_layer_lora_from_loop_tensors(
             ("w2", "ffn.shared_experts.w2"),
         ):
             ka, kb = f"{pfx}{sub}.lora_a", f"{pfx}{sub}.lora_b"
+            if (ka in tensors) != (kb in tensors):
+                raise ValueError(f"incomplete LoRA pair ({ka}, {kb}) in loop.safetensors")
             if ka in tensors and kb in tensors:
                 setattr(
                     ll,
                     site,
-                    (tensors[ka].to(torch.float32), tensors[kb].to(torch.float32)),
+                    (
+                        _require_finite(ka, tensors[ka].to(torch.float32)),
+                        _require_finite(kb, tensors[kb].to(torch.float32)),
+                    ),
                 )
-        if f"{pfx}attn.linears.wo_a.g0.lora_a" in tensors:
-            a_list = [
-                tensors[f"{pfx}attn.linears.wo_a.g{g}.lora_a"].to(torch.float32)
-                for g in range(n_groups)
-            ]
-            b_list = [
-                tensors[f"{pfx}attn.linears.wo_a.g{g}.lora_b"].to(torch.float32)
-                for g in range(n_groups)
-            ]
+                if consumed is not None:
+                    consumed.update((ka, kb))
+        wo_a_pre = f"{pfx}attn.linears.wo_a.g"
+        group_ids = sorted(
+            {
+                int(k[len(wo_a_pre) :].split(".", 1)[0])
+                for k in tensors
+                if k.startswith(wo_a_pre) and k[len(wo_a_pre) :].split(".", 1)[0].isdigit()
+            }
+        )
+        if group_ids:
+            if group_ids != list(range(len(group_ids))):
+                raise ValueError(f"non-contiguous wo_a group IDs {group_ids} at layer {layer_id}")
+            a_list, b_list = [], []
+            for g in group_ids:
+                ka = f"{wo_a_pre}{g}.lora_a"
+                kb = f"{wo_a_pre}{g}.lora_b"
+                if ka not in tensors or kb not in tensors:
+                    raise ValueError(f"incomplete wo_a group {g} pair at layer {layer_id}")
+                a_list.append(_require_finite(ka, tensors[ka].to(torch.float32)))
+                b_list.append(_require_finite(kb, tensors[kb].to(torch.float32)))
+                if consumed is not None:
+                    consumed.update((ka, kb))
             ll.wo_a = (torch.stack(a_list, dim=0), torch.stack(b_list, dim=0))
         out[layer_id] = ll
     return out
@@ -436,18 +497,27 @@ _TARGET_TO_ATTR: dict[str, str] = {
 }
 
 
-def _extract_layer_lora_from_sushi_adapter(adapter_dir: Path) -> dict[int, LayerLoRA]:
+def _extract_layer_lora_from_sushi_adapter(
+    adapter_dir: Path,
+    expected_sha: str | None = None,
+) -> dict[int, LayerLoRA]:
     """Load `stqtrain.export_adapter` safetensors (`blocks.{L}.*`) and strictly validate targets."""
     cfg = json.loads((adapter_dir / "adapter_config.json").read_text())
-    tensors = load_safetensors(str(adapter_dir / "adapter.safetensors"))
+    st_file = adapter_dir / "adapter.safetensors"
+    want_sha = expected_sha or cfg.get("adapter_sha256")
+    if want_sha:
+        if cfg.get("adapter_sha256") and cfg["adapter_sha256"] != want_sha:
+            raise ValueError(f"{adapter_dir}: adapter_config.json sha256 disagrees with loop.json")
+        if _file_sha256(st_file) != want_sha:
+            raise ValueError(f"{st_file}: sha256 mismatch")
+    tensors = load_safetensors(str(st_file))
     layer_ids = [int(x) for x in cfg["adapter_layers"]]
-    n_groups = int(cfg.get("wo_a_groups", 8))
     expected_targets = list(cfg.get("targets", ["wq_a", "wo_b"]))
+    consumed_all: set[str] = set()
 
     out: dict[int, LayerLoRA] = {}
     for layer_id in layer_ids:
         ll = LayerLoRA()
-        # P0-1 fix: `stqtrain.export_adapter` writes `blocks.{L}.*`!
         prefix_candidates = (
             f"blocks.{layer_id}.",
             f"layers.{layer_id}.",
@@ -480,8 +550,12 @@ def _extract_layer_lora_from_sushi_adapter(adapter_dir: Path) -> dict[int, Layer
                     ),
                     None,
                 )
+                if (ka is not None) != (kb is not None):
+                    raise ValueError(f"{adapter_dir}: incomplete LoRA pair for {pat} at layer {layer_id}")
                 if ka is not None and kb is not None:
-                    a, b = layer_keys[ka].to(torch.float32), layer_keys[kb].to(torch.float32)
+                    consumed_all.update((ka, kb))
+                    a = _require_finite(ka, layer_keys[ka].to(torch.float32))
+                    b = _require_finite(kb, layer_keys[kb].to(torch.float32))
                     if ka.endswith(".lora_A.weight"):
                         a = a.t().contiguous()
                         b = b.t().contiguous()
@@ -498,15 +572,26 @@ def _extract_layer_lora_from_sushi_adapter(adapter_dir: Path) -> dict[int, Layer
 
         g0 = find_pair(("attn.linears.wo_a.g0", "attn.wo_a.g0", "attn.wo_a_0"))
         if g0 is not None:
-            a_list, b_list = [], []
-            for g in range(n_groups):
-                gp = find_pair((f"attn.linears.wo_a.g{g}", f"attn.wo_a.g{g}", f"attn.wo_a_{g}"))
-                if gp is None:
-                    raise ValueError(
-                        f"missing wo_a group {g} for layer {layer_id} in {adapter_dir}"
-                    )
-                a_list.append(gp[0])
-                b_list.append(gp[1])
+            a_list, b_list = [g0[0]], [g0[1]]
+            if "wo_a_groups" in cfg:
+                n_groups = int(cfg["wo_a_groups"])
+                for g in range(1, n_groups):
+                    gp = find_pair((f"attn.linears.wo_a.g{g}", f"attn.wo_a.g{g}", f"attn.wo_a_{g}"))
+                    if gp is None:
+                        raise ValueError(
+                            f"missing wo_a group {g} for layer {layer_id} in {adapter_dir}"
+                        )
+                    a_list.append(gp[0])
+                    b_list.append(gp[1])
+            else:
+                g = 1
+                while True:
+                    gp = find_pair((f"attn.linears.wo_a.g{g}", f"attn.wo_a.g{g}", f"attn.wo_a_{g}"))
+                    if gp is None:
+                        break
+                    a_list.append(gp[0])
+                    b_list.append(gp[1])
+                    g += 1
             ll.wo_a = (torch.stack(a_list, dim=0), torch.stack(b_list, dim=0))
 
         # Strict validation: never silently drop expected targets!
@@ -520,6 +605,12 @@ def _extract_layer_lora_from_sushi_adapter(adapter_dir: Path) -> dict[int, Layer
                     f"in {adapter_dir}"
                 )
         out[layer_id] = ll
+
+    unconsumed = set(tensors) - consumed_all
+    if unconsumed:
+        raise ValueError(
+            f"{st_file}: unconsumed LoRA tensors (unsupported target or layer?): {sorted(unconsumed)[:5]}"
+        )
     return out
 
 
@@ -541,24 +632,46 @@ def load_loop_bundle(path: str | Path, *, zero: bool = False) -> LoopAdapterBund
 
 def _load_from_trainer_loop_dir(loop_dir: Path) -> LoopAdapterBundle:
     cfg: dict[str, Any] = json.loads((loop_dir / "loop_config.json").read_text())
+    if "format" in cfg and cfg["format"] != "exl3-mlx-dsv41-loop-v1":
+        raise ValueError(
+            f"{loop_dir}: unsupported loop_config format {cfg['format']!r}, expected 'exl3-mlx-dsv41-loop-v1'"
+        )
+    st_path = loop_dir / "loop.safetensors"
+    if "loop_sha256" in cfg and _file_sha256(st_path) != cfg["loop_sha256"]:
+        raise ValueError(f"{st_path}: sha256 mismatch vs loop_config.json")
     spec = cfg["spec"]
     if spec.get("lora_mode") != "stem":
         raise ValueError(f"only stem lora_mode is supported, got {spec.get('lora_mode')!r}")
-    tensors = load_safetensors(str(loop_dir / "loop.safetensors"))
+    if spec.get("horizon_cond", False):
+        raise ValueError(
+            f"{loop_dir}: horizon_cond=True checkpoints require vllm_loop_next (unsupported by legacy vllm_loop)"
+        )
+    tensors = load_safetensors(str(st_path))
+    if any(k.startswith("loop.entry.horizon.") for k in tensors):
+        raise ValueError(
+            f"{loop_dir}: loop.entry.horizon.* tensors require vllm_loop_next (unsupported by legacy vllm_loop)"
+        )
 
     core_start = int(spec["core_start"])
     core_end = int(spec["core_end"])
     passes = int(spec["passes"])
-    tcfg = (cfg.get("training") or {}).get("cfg") or {}
+    tr = cfg.get("training") or {}
+    tcfg = tr.get("cfg") or {}
     lora_scale = float(tcfg.get("scale", 2.0))
     control = bool(tcfg.get("control", False))
+    raw_round = tcfg.get("lora_round") or tr.get("lora_round") or "trainer"
+    lora_round = _validate_lora_round(str(raw_round))
 
+    consumed: set[str] = set()
     entries: dict[int, WorkspaceEntryWeights] = {}
     for q in range(1, passes):
-        gs = tensors[f"loop.entry.p{q}.gs"].to(torch.float32)
-        gm = tensors[f"loop.entry.p{q}.gm"].to(torch.float32)
-        a = tensors[f"loop.entry.p{q}.a"].to(torch.float32)
-        b = tensors[f"loop.entry.p{q}.b"].to(torch.float32)
+        k_gs, k_gm = f"loop.entry.p{q}.gs", f"loop.entry.p{q}.gm"
+        k_a, k_b = f"loop.entry.p{q}.a", f"loop.entry.p{q}.b"
+        gs = _require_finite(k_gs, tensors[k_gs].to(torch.float32))
+        gm = _require_finite(k_gm, tensors[k_gm].to(torch.float32))
+        a = _require_finite(k_a, tensors[k_a].to(torch.float32))
+        b = _require_finite(k_b, tensors[k_b].to(torch.float32))
+        consumed.update((k_gs, k_gm, k_a, k_b))
         is_zero = bool(torch.count_nonzero(gs) == 0 and torch.count_nonzero(gm) == 0)
         entries[q] = WorkspaceEntryWeights(gs=gs, gm=gm, a=a, b=b, is_zero=is_zero)
 
@@ -572,8 +685,13 @@ def _load_from_trainer_loop_dir(loop_dir: Path) -> LoopAdapterBundle:
         {int(k.split(".")[3]) for k in tensors if k.startswith("loop.coda.blocks.")}
     )
 
-    core_lora = _extract_layer_lora_from_loop_tensors(tensors, "core", core_layers)
-    coda_lora = _extract_layer_lora_from_loop_tensors(tensors, "coda", coda_layers)
+    core_lora = _extract_layer_lora_from_loop_tensors(tensors, "core", core_layers, consumed=consumed)
+    coda_lora = _extract_layer_lora_from_loop_tensors(tensors, "coda", coda_layers, consumed=consumed)
+    unconsumed = set(tensors) - consumed
+    if unconsumed:
+        raise ValueError(
+            f"{st_path}: unconsumed tensors in loop.safetensors: {sorted(unconsumed)[:5]}"
+        )
 
     return LoopAdapterBundle(
         core_start=core_start,
@@ -589,14 +707,17 @@ def _load_from_trainer_loop_dir(loop_dir: Path) -> LoopAdapterBundle:
         core_lora=core_lora,
         coda_lora=coda_lora,
         delta_rms_match=bool(spec.get("delta_rms_match", False)),
+        lora_round=lora_round,
     )
 
 
 def _load_export_part(export_dir: Path, meta: dict[str, Any], part: str) -> dict[int, LayerLoRA]:
     """The LoRA of `core` or `coda`; {} when the export has none. An incomplete copy must not run without it."""
+    part_info = (meta.get("adapters") or {}).get(part)
     if (export_dir / part / "adapter_config.json").is_file():
-        return _extract_layer_lora_from_sushi_adapter(export_dir / part)
-    if part in (meta.get("adapters") or {}):
+        exp_sha = part_info.get("adapter_sha256") if isinstance(part_info, dict) else None
+        return _extract_layer_lora_from_sushi_adapter(export_dir / part, expected_sha=exp_sha)
+    if part_info is not None:
         raise FileNotFoundError(
             f"{export_dir}: loop.json lists a {part} adapter, but {part}/adapter_config.json is missing "
             "(incomplete copy of the export?)"
@@ -606,18 +727,44 @@ def _load_export_part(export_dir: Path, meta: dict[str, Any], part: str) -> dict
 
 def _load_from_sushi_export_dir(export_dir: Path) -> LoopAdapterBundle:
     meta = json.loads((export_dir / "loop.json").read_text())
-    et = load_safetensors(str(export_dir / "entry.safetensors"))
+    if "format" in meta and meta["format"] != "sushi-dsv41-loop-v1":
+        raise ValueError(
+            f"{export_dir}: unsupported loop.json format {meta['format']!r}, expected 'sushi-dsv41-loop-v1'"
+        )
+    if meta.get("horizon_cond", False):
+        raise ValueError(
+            f"{export_dir}: horizon_cond=True exports require vllm_loop_next (unsupported by legacy vllm_loop)"
+        )
+    lora_round = _validate_lora_round(str(meta.get("lora_round") or "trainer"))
+    entry_file = export_dir / "entry.safetensors"
+    if "entry_sha256" in meta and _file_sha256(entry_file) != meta["entry_sha256"]:
+        raise ValueError(f"{entry_file}: sha256 mismatch vs loop.json")
+    et = load_safetensors(str(entry_file))
+    if any(k.startswith("entry.horizon.") for k in et):
+        raise ValueError(
+            f"{entry_file}: entry.horizon.* tensors require vllm_loop_next (unsupported by legacy vllm_loop)"
+        )
     core_start, core_end = int(meta["core"][0]), int(meta["core"][1])
     passes = int(meta["passes"])
 
+    consumed_entry: set[str] = set()
     entries: dict[int, WorkspaceEntryWeights] = {}
     for q in range(1, passes):
-        gs = et[f"entry.p{q}.gs"].to(torch.float32)
-        gm = et[f"entry.p{q}.gm"].to(torch.float32)
-        a = et[f"entry.p{q}.a"].to(torch.float32)
-        b = et[f"entry.p{q}.b"].to(torch.float32)
+        k_gs, k_gm = f"entry.p{q}.gs", f"entry.p{q}.gm"
+        k_a, k_b = f"entry.p{q}.a", f"entry.p{q}.b"
+        gs = _require_finite(k_gs, et[k_gs].to(torch.float32))
+        gm = _require_finite(k_gm, et[k_gm].to(torch.float32))
+        a = _require_finite(k_a, et[k_a].to(torch.float32))
+        b = _require_finite(k_b, et[k_b].to(torch.float32))
+        consumed_entry.update((k_gs, k_gm, k_a, k_b))
         is_zero = bool(torch.count_nonzero(gs) == 0 and torch.count_nonzero(gm) == 0)
         entries[q] = WorkspaceEntryWeights(gs=gs, gm=gm, a=a, b=b, is_zero=is_zero)
+
+    unconsumed_entry = set(et) - consumed_entry
+    if unconsumed_entry:
+        raise ValueError(
+            f"{entry_file}: unconsumed entry tensors: {sorted(unconsumed_entry)[:5]}"
+        )
 
     core_lora = _load_export_part(export_dir, meta, "core")
     coda_lora = _load_export_part(export_dir, meta, "coda")
@@ -636,4 +783,5 @@ def _load_from_sushi_export_dir(export_dir: Path) -> LoopAdapterBundle:
         core_lora=core_lora,
         coda_lora=coda_lora,
         delta_rms_match=bool(meta.get("delta_rms_match", False)),
+        lora_round=lora_round,
     )

@@ -66,10 +66,20 @@ elif [ "$TP" = "auto" ]; then
   fi
 fi
 
+case "${TP:-}" in
+  1|2|4|8) ;;
+  *)
+    if [ "${FORCE_TP:-0}" != "1" ]; then
+      echo "ERROR: Unsupported TP='${TP:-}' (DeepSeek-V4.1-Flash-1017 wo_a_groups=8 requires TP in {1, 2, 4, 8})." >&2
+      exit 1
+    fi
+    ;;
+esac
+
 if command -v nvidia-smi >/dev/null 2>&1; then
-  VRAM_MIB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -d ' ' || echo 96000)
-  if [ "${TP:-4}" -le 4 ] && [ "${VRAM_MIB:-96000}" -gt 0 ] && [ "${VRAM_MIB:-96000}" -lt 88000 ] && [ "${FORCE_TP:-0}" != "1" ]; then
-    echo "ERROR: Detected ${TP}x $((VRAM_MIB / 1024)) GiB GPUs. At TP=4, DeepSeek-V4.1 requires >= 94 GB/GPU" >&2
+  VRAM_MIB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -d ' ' || echo "")
+  if [[ "${VRAM_MIB:-}" =~ ^[0-9]+$ ]] && [ "${TP:-4}" -le 4 ] && [ "$VRAM_MIB" -gt 0 ] && [ "$VRAM_MIB" -lt 88000 ] && [ "${FORCE_TP:-0}" != "1" ]; then
+    echo "ERROR: Detected ${TP}x $((VRAM_MIB / 1024)) GiB GPUs. At TP=${TP}, DeepSeek-V4.1-Flash-1017 requires >= 94 GB/GPU" >&2
     echo "       (4x RTX PRO 6000 96GB, 4x H100 NVL 94GB, 4x H200 141GB, or 4x 128GB DGX Sparks)." >&2
     echo "       4x 80GB H100 OOMs by ~240 MiB on Hopper MXFP8->BF16 load; use 8x 80GB (TP=8) instead!" >&2
     exit 1
@@ -172,11 +182,11 @@ if "$VLLM_BIN" serve --help 2>&1 | grep -q -- '--language-model-only'; then
   EXTRA_ARGS+=(--language-model-only)
 fi
 
-echo "[dsv41-vllm-serve] Serving Looped DeepSeek-V4.1-Flash-1017 (CUDA Graphs ON) on http://0.0.0.0:\$PORT/v1"
+echo "[dsv41-vllm-serve] Serving Looped DeepSeek-V4.1-Flash-1017 (CUDA Graphs ON) on http://\${HOST:-127.0.0.1}:\$PORT/v1"
 echo "  model=\$MODEL | adapter=\$(basename "\$DSV41_LOOP_DIR") | depth=\$DSV41_LOOP_DEPTH | omega=\$DSV41_LOOP_CD_OMEGA | TP=\$TP_SIZE | engram=\$ENGRAM"
 exec "$VLLM_BIN" serve "\$MODEL" \\
   --served-model-name "deepseek-v41-flash-1017" \\
-  --host "\${HOST:-0.0.0.0}" --port "\$PORT" \\
+  --host "\${HOST:-127.0.0.1}" --port "\$PORT" \\
   --tensor-parallel-size "\$TP_SIZE" \\
   "\${EXTRA_ARGS[@]}" \\
   --tokenizer-mode deepseek_v41 \\

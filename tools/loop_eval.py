@@ -70,16 +70,30 @@ def parse_arm(text):
     name, _, spec = text.partition("=")
     if not name or not spec:
         raise SystemExit(f"--arm {text!r}: NAME=SPEC")
+    if "/" in name or "\\" in name or name in (".", ".."):
+        raise SystemExit(f"--arm {text!r}: arm name {name!r} must not contain path separators")
     kind, _, rest = spec.partition(":")
     if kind == "base":
+        if rest:
+            raise SystemExit(f"--arm {text!r}: base takes no argument")
         return {"name": name, "kind": "base"}
     usage = (f"--arm {text!r}: base | adapter:<dir> | loop:<ckpt dir>[@T] | loop0:<ckpt dir>[@T] | "
              "loopanc:<ckpt dir>[@T] | loopctl:<ckpt dir> | loopcd:<ckpt dir>@T:<omega>[:first|prev]")
     if kind not in ("adapter",) + LOOP_KINDS or not rest:
         raise SystemExit(usage)
     path, _, depth = rest.partition("@")
+    if not path:
+        raise SystemExit(usage)
     if kind != "loopcd":
-        return {"name": name, "kind": kind, "path": path, "T": int(depth) if depth else None}
+        if depth and kind in ("adapter", "loopctl"):
+            raise SystemExit(f"{usage} ({kind} does not take @T)")
+        try:
+            t_val = int(depth) if depth else None
+        except ValueError:
+            raise SystemExit(usage) from None
+        if t_val is not None and t_val < 1:
+            raise SystemExit(f"{usage} (T >= 1)")
+        return {"name": name, "kind": kind, "path": path, "T": t_val}
     parts = depth.split(":")
     try:
         t, omega, ref = int(parts[0]), float(parts[1]), (parts[2] if len(parts) > 2 else "prev")
@@ -270,10 +284,13 @@ def cached_results(f, fm, ident, n):
 
 
 def run_arm(model, arm, items, rows, batch, log, batch_tokens=0):
+    if not hasattr(model, "_orig_spec"):
+        model._orig_spec = model.spec
     model.control = False
     block.set_lora_round(arm_lora_round(arm))
     model.loop_cd_omega, model.loop_cd_ref = float(arm.get("omega", 0.0)), arm.get("ref", "prev")
     if arm["kind"] == "base":
+        model.spec = model._orig_spec
         lora, scale = base_lora(model.layers), 0.0
         model.passes = 1
     else:
@@ -281,7 +298,7 @@ def run_arm(model, arm, items, rows, batch, log, batch_tokens=0):
         if arm["kind"] == "adapter" or has_adapter:
             lora, scale, _ = load_adapter(arm["path"], model.layers)
             if arm["kind"] == "adapter":  # a stem spec, of the first loop arm or the one before, would ignore this LoRA
-                model.spec = dataclasses.replace(model.spec, lora_mode="tied")
+                model.spec = dataclasses.replace(model._orig_spec, lora_mode="tied")
         else:  # a stem (looped-Qwen layout) checkpoint: no B20 adapter, its LoRA lives in loop/
             lora = base_lora(model.layers)
             lcfg = json.loads((Path(arm["path"]) / "loop" / "loop_config.json").read_text())
@@ -292,6 +309,7 @@ def run_arm(model, arm, items, rows, batch, log, batch_tokens=0):
             if spec.core != model.spec.core:
                 raise SystemExit(f"arm {arm['name']}: core {spec.core} != the model's {model.spec.core}")
             model.spec = spec
+            model._orig_spec = spec
             model.set_loop(loop)
             lcfg = json.loads((Path(arm["path"]) / "loop" / "loop_config.json").read_text())
             model.control = bool(lcfg.get("training", {}).get("cfg", {}).get("control", False)) or (
@@ -305,7 +323,8 @@ def run_arm(model, arm, items, rows, batch, log, batch_tokens=0):
                     model.set_loop(LP.zero_loop(loop))
                 else:
                     model.set_loop(LP.anchor_only_loop(loop, delta_rms_match=bool(getattr(spec, "delta_rms_match", False))))
-            model.passes = 1 if model.control else int(arm["T"] or spec.passes)
+            t_passes = spec.passes if arm["T"] is None else int(arm["T"])
+            model.passes = 1 if model.control else t_passes
             if arm["kind"] == "loopcd" and model.passes < 2:
                 raise SystemExit(f"arm {arm['name']}: LoopCD needs a loop at T >= 2 (a --control checkpoint runs T = 1)")
     out, t0 = [], time.perf_counter()
@@ -370,7 +389,7 @@ def summarize(results, arms, control):
                                       "nll_tok": sum(r["nll_sum_by_group"][g] for r in gs) / tok if tok else None}
             s[t] = d
         summ["arms"][a] = s
-    refs = [x for x in ("base", control) if x in arms]
+    refs = list(dict.fromkeys(x for x in ("base", control) if x in arms))
     for ref in refs:
         for a in arms:
             if a == ref:
@@ -431,6 +450,8 @@ def main():
     names = [x["name"] for x in arms]
     if len(set(names)) != len(names):
         raise SystemExit("arm names must be unique")
+    if a.control is not None and a.control not in names:
+        raise SystemExit(f"--control {a.control!r} is not among --arm names {names}")
     items = [json.loads(line) for line in Path(a.items).read_text().splitlines() if line.strip()]
     if a.limit:
         items = items[:a.limit]

@@ -88,20 +88,27 @@ def load_export(directory):
         raise ValueError(f"{d}: lora_round {meta.get('lora_round')!r}; only 'trainer' is supported")
     if meta.get("control"):
         raise ValueError(f"{d}: control exports are not supported")
+    if meta.get("horizon_cond"):
+        raise ValueError(f"{d}: horizon_cond exports are not supported; use vllm_loop_next")
     ef = d / "entry.safetensors"
     if _sha(ef) != meta["entry_sha256"]:
         raise ValueError(f"{ef}: sha256 mismatch")
     et = load_file(str(ef))
     D, hc, r = int(meta["hidden"]), int(meta["hc_mult"]), int(meta["entry_rank"])
     entry = {}
+    consumed_entry = set()
     for q in range(1, int(meta["passes"])):
-        e = {k: _finite(f"entry.p{q}.{k}", et[f"entry.p{q}.{k}"].float()) for k in ("gs", "gm", "a", "b")}
+        keys = {k: f"entry.p{q}.{k}" for k in ("gs", "gm", "a", "b")}
+        consumed_entry.update(keys.values())
+        e = {k: _finite(fk, et[fk].float()) for k, fk in keys.items()}
         want = {"gs": (hc, D), "gm": (hc, D), "a": (2 * D, r), "b": (r, D)}
         for k, shp in want.items():
             if tuple(e[k].shape) != shp:
                 raise ValueError(f"entry.p{q}.{k}: shape {tuple(e[k].shape)} != {shp}")
         e["zero"] = not (bool((e["gs"] != 0).any()) or bool((e["gm"] != 0).any()))
         entry[q] = e
+    if set(et) != consumed_entry:
+        raise ValueError(f"{ef}: unexpected entry tensors: {sorted(set(et) - consumed_entry)[:4]}")
     scale = float(meta["lora_scale"])
     ad = meta.get("adapters", {})
     core = _adapters(d / "core", ad["core"], scale) if "core" in ad else {}

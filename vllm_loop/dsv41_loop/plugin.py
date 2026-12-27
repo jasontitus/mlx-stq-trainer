@@ -32,8 +32,8 @@ from __future__ import annotations
 import logging
 import math
 import os
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, replace
+from typing import Any, Sequence
 
 import torch
 from torch import nn
@@ -95,6 +95,10 @@ class LoopRuntimeConfig:
             raise ValueError(f"DSV41_LOOP_DEPTH must be >= 1, got {depth}")
         zero = os.environ.get("DSV41_LOOP_ZERO", "0").strip().lower() in ("1", "true", "yes")
         cd_omega = float(os.environ.get("DSV41_LOOP_CD_OMEGA", "0.0"))
+        if not math.isfinite(cd_omega) or cd_omega < 0.0:
+            raise ValueError(f"DSV41_LOOP_CD_OMEGA must be finite and >= 0.0, got {cd_omega}")
+        if control_t1:
+            cd_omega = 0.0
         cd_ref = os.environ.get("DSV41_LOOP_CD_REF", "prev").strip().lower()
         if cd_ref not in ("prev", "first"):
             raise ValueError(f"DSV41_LOOP_CD_REF must be 'prev' or 'first', got {cd_ref!r}")
@@ -136,6 +140,23 @@ def _tp_info() -> tuple[int, int]:
     return get_tensor_model_parallel_rank(), get_tensor_model_parallel_world_size()
 
 
+def _tp_gather_int(local_val: int, tp_size: int) -> list[int] | None:
+    if tp_size <= 1:
+        return [int(local_val)]
+    try:
+        import torch.distributed as dist
+        from vllm.distributed import get_tp_group
+
+        grp = getattr(get_tp_group(), "cpu_group", None)
+        if grp is None or not dist.is_initialized():
+            return None
+        out: list[int] = [0] * tp_size
+        dist.all_gather_object(out, int(local_val), group=grp)
+        return out
+    except Exception:
+        return None
+
+
 class ShardedLayerLoRA:
     """TP-sharded, pre-scaled, fused Tensor-Core LoRA weights for one adapted DeepSeek-V4.1 layer.
 
@@ -158,9 +179,15 @@ class ShardedLayerLoRA:
         device: torch.device,
         lora_dtype: torch.dtype = torch.bfloat16,
         q_lora_rank: int | None = None,
+        lora_round: str = "trainer",
+        wq_b_part_sizes: Sequence[int] | None = None,
+        wo_a_part_groups: Sequence[int] | None = None,
+        wo_b_part_sizes: Sequence[int] | None = None,
+        shexp_part_sizes: Sequence[int] | None = None,
     ) -> None:
         self.scale = float(scale)
         self.lora_dtype = lora_dtype
+        self.lora_round = lora_round
 
         def mv_a(t: torch.Tensor) -> torch.Tensor:
             # Copy out of file-backed safetensors mmap into anonymous RAM before H2D
@@ -192,7 +219,9 @@ class ShardedLayerLoRA:
             self.fused_wqa_wkv_out = int(out_qa + out_kv)
 
         if raw.wq_b is not None:
-            b_shard = pad_and_slice_column(raw.wq_b[1], tp_rank, tp_size, wq_b_local_out)
+            b_shard = pad_and_slice_column(
+                raw.wq_b[1], tp_rank, tp_size, wq_b_local_out, partition_sizes=wq_b_part_sizes
+            )
             self.wq_b: tuple[torch.Tensor, torch.Tensor] | None = (
                 mv_a(raw.wq_b[0]),
                 mv_b(b_shard),
@@ -202,12 +231,13 @@ class ShardedLayerLoRA:
 
         if raw.wo_a is not None:
             total_groups = raw.wo_a[0].shape[0]
-            if tp_size * wo_a_local_groups != total_groups:
+            grp_sizes = [int(g) for g in wo_a_part_groups] if wo_a_part_groups is not None else [wo_a_local_groups] * tp_size
+            if sum(grp_sizes) != total_groups:
                 raise ValueError(
-                    f"wo_a LoRA groups={total_groups} != tp_size*wo_a_local_groups={tp_size}*{wo_a_local_groups}"
+                    f"wo_a LoRA groups={total_groups} != sum(wo_a_local_groups)={sum(grp_sizes)}"
                 )
-            g0 = tp_rank * wo_a_local_groups
-            g1 = g0 + wo_a_local_groups
+            g0 = sum(grp_sizes[:tp_rank])
+            g1 = g0 + grp_sizes[tp_rank]
             self.wo_a: tuple[torch.Tensor, torch.Tensor] | None = (
                 mv_a(raw.wo_a[0][g0:g1]),
                 mv_b(raw.wo_a[1][g0:g1]),
@@ -216,7 +246,9 @@ class ShardedLayerLoRA:
             self.wo_a = None
 
         if raw.wo_b is not None:
-            a_shard = pad_and_slice_row(raw.wo_b[0], tp_rank, tp_size, wo_b_local_in)
+            a_shard = pad_and_slice_row(
+                raw.wo_b[0], tp_rank, tp_size, wo_b_local_in, partition_sizes=wo_b_part_sizes
+            )
             self.wo_b: tuple[torch.Tensor, torch.Tensor] | None = (
                 mv_a(a_shard),
                 mv_b(raw.wo_b[1]),
@@ -234,8 +266,20 @@ class ShardedLayerLoRA:
                 "shared_experts module is absent/fused (shexp_local_inter=None)."
             )
         if shexp_local_inter is not None:
-            b1_s = pad_and_slice_column(raw.w1[1], tp_rank, tp_size, shexp_local_inter) if raw.w1 is not None else None
-            b3_s = pad_and_slice_column(raw.w3[1], tp_rank, tp_size, shexp_local_inter) if raw.w3 is not None else None
+            b1_s = (
+                pad_and_slice_column(
+                    raw.w1[1], tp_rank, tp_size, shexp_local_inter, partition_sizes=shexp_part_sizes
+                )
+                if raw.w1 is not None
+                else None
+            )
+            b3_s = (
+                pad_and_slice_column(
+                    raw.w3[1], tp_rank, tp_size, shexp_local_inter, partition_sizes=shexp_part_sizes
+                )
+                if raw.w3 is not None
+                else None
+            )
             if raw.w1 is not None and b1_s is not None:
                 self.w1 = (mv_a(raw.w1[0]), mv_b(b1_s))
             if raw.w3 is not None and b3_s is not None:
@@ -252,7 +296,11 @@ class ShardedLayerLoRA:
                 )
             if raw.w2 is not None:
                 self.w2 = (
-                    mv_a(pad_and_slice_row(raw.w2[0], tp_rank, tp_size, shexp_local_inter)),
+                    mv_a(
+                        pad_and_slice_row(
+                            raw.w2[0], tp_rank, tp_size, shexp_local_inter, partition_sizes=shexp_part_sizes
+                        )
+                    ),
                     mv_b(raw.w2[1]),
                 )
 
@@ -291,21 +339,22 @@ def _install_attention_hooks(attn: nn.Module) -> None:
         lora = attn._dsv41_lora
         if lora.wq_a is None and lora.wkv is None:
             return qr_kv
+        lr = lora.lora_round
         if lora.fused_wqa_wkv is not None and qr_kv.shape[-1] == lora.fused_wqa_wkv_out:
-            return lora_addmm(qr_kv, hidden_states, lora.fused_wqa_wkv[0], lora.fused_wqa_wkv[1])
+            return lora_addmm(qr_kv, hidden_states, lora.fused_wqa_wkv[0], lora.fused_wqa_wkv[1], lora_round=lr)
         out = qr_kv.clone()
         if lora.fused_wqa_wkv is not None and qr_kv.shape[-1] > lora.fused_wqa_wkv_out:
             w = lora.fused_wqa_wkv_out
-            out[..., :w] = lora_addmm(out[..., :w], hidden_states, lora.fused_wqa_wkv[0], lora.fused_wqa_wkv[1])
+            out[..., :w] = lora_addmm(out[..., :w], hidden_states, lora.fused_wqa_wkv[0], lora.fused_wqa_wkv[1], lora_round=lr)
             return out
         if lora.wq_a is not None:
             out[..., : attn.q_lora_rank] = lora_addmm(
-                out[..., : attn.q_lora_rank], hidden_states, lora.wq_a[0], lora.wq_a[1]
+                out[..., : attn.q_lora_rank], hidden_states, lora.wq_a[0], lora.wq_a[1], lora_round=lr
             )
         if lora.wkv is not None:
             kv_end = attn.q_lora_rank + lora.wkv[1].shape[1]
             out[..., attn.q_lora_rank : kv_end] = lora_addmm(
-                out[..., attn.q_lora_rank : kv_end], hidden_states, lora.wkv[0], lora.wkv[1]
+                out[..., attn.q_lora_rank : kv_end], hidden_states, lora.wkv[0], lora.wkv[1], lora_round=lr
             )
         return out
 
@@ -323,7 +372,7 @@ def _install_attention_hooks(attn: nn.Module) -> None:
             raise TypeError(
                 f"{attn.prefix}: expected BF16 tensor qr for wq_b LoRA, got {type(qr)}"
             )
-        return lora_addmm(q, qr, lora.wq_b[0], lora.wq_b[1])
+        return lora_addmm(q, qr, lora.wq_b[0], lora.wq_b[1], lora_round=lora.lora_round)
 
     def hooked_o_proj(attn_out: Any, positions: torch.Tensor) -> torch.Tensor:
         if not attn._dsv41_lora_active or attn._dsv41_lora is None:
@@ -338,6 +387,7 @@ def _install_attention_hooks(attn: nn.Module) -> None:
             )
         if attn_out.shape[0] == 0:
             return orig_o_proj(attn_out, positions)
+        lr = lora.lora_round
         o = attn_out[:, : attn.n_local_heads, :]
         cos_sin_cache = attn.rotary_emb.cos_sin_cache
         heads_per_group = attn.n_local_heads // attn.n_local_groups
@@ -363,15 +413,19 @@ def _install_attention_hooks(attn: nn.Module) -> None:
                 nope_dim=attn.nope_head_dim,
                 rope_dim=attn.rope_head_dim,
             )
-            z = grouped_wo_a_lora_add(z, x_groups, lora.wo_a[0], lora.wo_a[1])
+            z = grouped_wo_a_lora_add(z, x_groups, lora.wo_a[0], lora.wo_a[1], lora_round=lr)
         z_flat = z.flatten(1)
         out = attn._wo_b_proj(z_flat)
         if lora.wo_b is not None:
             if getattr(attn.wo_b, "reduce_results", True):
-                d = _tp_all_reduce(lora_mm_pair(z_flat, lora.wo_b[0], lora.wo_b[1], out.dtype))
-                out = out + d
+                mm_dt = torch.float32 if lora.wo_b[0].dtype != out.dtype else out.dtype
+                d = _tp_all_reduce(lora_mm_pair(z_flat, lora.wo_b[0], lora.wo_b[1], mm_dt))
+                if d.dtype == out.dtype or lr == "sushi":
+                    out = out + (d if d.dtype == out.dtype else d.to(out.dtype))
+                else:
+                    out = (out.to(torch.float32) + d).to(out.dtype)
             else:
-                out = lora_addmm(out, z_flat, lora.wo_b[0], lora.wo_b[1])
+                out = lora_addmm(out, z_flat, lora.wo_b[0], lora.wo_b[1], lora_round=lr)
         return out
 
     attn._fused_wqa_wkv_gemm = hooked_fused_wqa_wkv
@@ -409,28 +463,33 @@ def _install_shared_expert_hooks(layer: nn.Module, *, expect_shared_lora: bool =
         lora = shexp._dsv41_lora
         if lora.w1 is None and lora.w3 is None and lora.w2 is None:
             return orig_forward(x)
+        lr = lora.lora_round
         gate_up, _ = shexp.gate_up_proj(x)
         if lora.fused_w13 is not None:
-            gate_up = lora_addmm(gate_up, x, lora.fused_w13[0], lora.fused_w13[1])
+            gate_up = lora_addmm(gate_up, x, lora.fused_w13[0], lora.fused_w13[1], lora_round=lr)
         elif lora.w1 is not None or lora.w3 is not None:
             inter_local = gate_up.shape[-1] // 2
             gate_up = gate_up.clone()
             if lora.w1 is not None:
                 gate_up[..., :inter_local] = lora_addmm(
-                    gate_up[..., :inter_local], x, lora.w1[0], lora.w1[1]
+                    gate_up[..., :inter_local], x, lora.w1[0], lora.w1[1], lora_round=lr
                 )
             if lora.w3 is not None:
                 gate_up[..., inter_local:] = lora_addmm(
-                    gate_up[..., inter_local:], x, lora.w3[0], lora.w3[1]
+                    gate_up[..., inter_local:], x, lora.w3[0], lora.w3[1], lora_round=lr
                 )
         act = shexp.act_fn(gate_up)
         out, _ = shexp.down_proj(act)
         if lora.w2 is not None:
             if getattr(shexp.down_proj, "reduce_results", False):
-                d = _tp_all_reduce(lora_mm_pair(act, lora.w2[0], lora.w2[1], out.dtype))
-                out = out + d
+                mm_dt = torch.float32 if lora.w2[0].dtype != out.dtype else out.dtype
+                d = _tp_all_reduce(lora_mm_pair(act, lora.w2[0], lora.w2[1], mm_dt))
+                if d.dtype == out.dtype or lr == "sushi":
+                    out = out + (d if d.dtype == out.dtype else d.to(out.dtype))
+                else:
+                    out = (out.to(torch.float32) + d).to(out.dtype)
             else:
-                out = lora_addmm(out, act, lora.w2[0], lora.w2[1])
+                out = lora_addmm(out, act, lora.w2[0], lora.w2[1], lora_round=lr)
         return out
 
     shexp.forward = hooked_forward
@@ -572,37 +631,40 @@ def run_looped_layers(
     )
     anchor_pre = pre_mix
 
+    effective_control = (bundle.control or cfg.control_t1) and not cfg.disable_lora
+    active_depth = 1 if effective_control else cfg.depth
+
     # P1-4 fix: preserve topk_indices_buffer across passes if core_start is not an index source.
     saved_topk: torch.Tensor | None = None
     core_start_attn = model.layers[core_start].attn
     topk_buf = getattr(model, "topk_indices_buffer", None)
     if (
-        cfg.depth > 1
+        active_depth > 1
         and topk_buf is not None
         and not getattr(core_start_attn, "is_index_source", True)
     ):
         saved_topk = topk_buf[: positions.shape[0]].clone()
 
-    # 2. Core passes p = 0 .. depth - 1 over layers [core_start, core_end).
+    # 2. Core passes p = 0 .. active_depth - 1 over layers [core_start, core_end).
     s_first: torch.Tensor | None = None
     s_prev: torch.Tensor | None = None
     s_curr: torch.Tensor | None = None
     s_pre_curr: torch.Tensor | None = None
 
     try:
-        for p in range(cfg.depth):
+        for p in range(active_depth):
             if p > 0 and saved_topk is not None and topk_buf is not None:
                 topk_buf[: positions.shape[0]].copy_(saved_topk)
 
             if p == 0:
                 # P1-5 fix: clone anchor_h on pass 0 when looping so in-place mHC ops cannot corrupt it.
-                pass_in = anchor_h.clone() if cfg.depth > 1 else anchor_h
+                pass_in = anchor_h.clone() if active_depth > 1 else anchor_h
             else:
                 slot = min(p, bundle.passes - 1)
                 ew = device_entries[slot]
                 # P1-1 fix: use precomputed host bool `ew.is_zero` (zero GPU->CPU syncs!).
                 if ew.is_zero:
-                    pass_in = anchor_h.clone() if p + 1 < cfg.depth else anchor_h
+                    pass_in = anchor_h.clone() if p + 1 < active_depth else anchor_h
                 else:
                     assert s_curr is not None
                     pass_in = entry_apply(
@@ -617,7 +679,6 @@ def run_looped_layers(
                     )
 
             # P1-3 fix: honor bundle.control and cfg.control_t1 at depth=1 (p=0) too!
-            effective_control = (bundle.control or cfg.control_t1) and not cfg.disable_lora
             lora_on = (not cfg.disable_lora) and ((p >= 1) or effective_control)
             for lid in range(core_start, core_end):
                 _set_layer_swa_pass(model.layers[lid], p)
@@ -659,14 +720,13 @@ def run_looped_layers(
 
     # 3. Optional LoopCD-Hidden contrast before coda layer `core_end` (36).
     coda_in = s_curr
-    if cfg.depth >= 2 and cfg.cd_omega != 0.0:
+    if not effective_control and active_depth >= 2 and cfg.cd_omega != 0.0:
         ref = s_prev if cfg.cd_ref == "prev" else s_first
         assert ref is not None
         coda_in = loop_cd(s_curr, ref, cfg.cd_omega)
 
     # 4. Coda: layers [core_end, end_layer), LoRA active iff (T > 1 or control) and not disable_lora.
-    effective_control = (bundle.control or cfg.control_t1) and not cfg.disable_lora
-    coda_lora_on = (not cfg.disable_lora) and (cfg.depth > 1 or effective_control)
+    coda_lora_on = (not cfg.disable_lora) and (active_depth > 1 or effective_control)
     try:
         for lid in range(core_end, end_layer):
             _set_layer_lora_active(model.layers[lid], coda_lora_on and (lid in bundle.coda_lora))
@@ -707,6 +767,9 @@ def register() -> None:
     _REGISTERED = True
     bundle = load_loop_bundle(cfg.loop_dir, zero=cfg.zero)
     effective_control = (bundle.control or cfg.control_t1) and not cfg.disable_lora
+    if effective_control and (cfg.depth != 1 or cfg.cd_omega != 0.0):
+        logger.warning("dsv41_loop: control checkpoint active; clamping runtime to depth=1, cd_omega=0.0.")
+        cfg = replace(cfg, depth=1, cd_omega=0.0)
     logger.info(
         "dsv41_loop enabled: dir=%s depth=%d zero=%s cd_omega=%.3f cd_ref=%s "
         "anchor_only=%s control_t1=%s disable_lora=%s core=[%d,%d) trained_passes=%d scale=%.3f control=%s",
@@ -927,15 +990,29 @@ def register() -> None:
                 moe = self.layers[b_lid].ffn
                 moe.defers_finalize = lambda _n: False  # type: ignore[method-assign]
 
+        model_cfg = getattr(self, "config", getattr(vllm_config.model_config, "hf_config", None))
+        if model_cfg is not None:
+            m_hidden = getattr(model_cfg, "hidden_size", None)
+            if m_hidden is not None and int(m_hidden) != bundle.hidden_size:
+                raise ValueError(
+                    f"dsv41_loop bundle hidden_size={bundle.hidden_size} != model hidden_size={m_hidden}"
+                )
+            m_hc = getattr(model_cfg, "hc_mult", None)
+            if m_hc is not None and int(m_hc) != bundle.hc_mult:
+                raise ValueError(
+                    f"dsv41_loop bundle hc_mult={bundle.hc_mult} != model hc_mult={m_hc}"
+                )
+        total_layers = int(getattr(model_cfg, "num_hidden_layers", self.end_layer))
+
         bad_core = [lid for lid in bundle.core_lora if not (bundle.core_start <= lid < bundle.core_end)]
         if bad_core:
             raise ValueError(
                 f"dsv41_loop core_lora has layer IDs {bad_core} outside [{bundle.core_start}, {bundle.core_end})"
             )
-        bad_coda = [lid for lid in bundle.coda_lora if lid < bundle.core_end]
+        bad_coda = [lid for lid in bundle.coda_lora if not (bundle.core_end <= lid < total_layers)]
         if bad_coda:
             raise ValueError(
-                f"dsv41_loop coda_lora has layer IDs {bad_coda} < core_end ({bundle.core_end})"
+                f"dsv41_loop coda_lora has layer IDs {bad_coda} outside [{bundle.core_end}, {total_layers})"
             )
 
         # Register per-pass SWA caches on core layers and install LoRA hooks only where LoRA is active.
@@ -943,7 +1020,7 @@ def register() -> None:
             _register_pass_swa_caches(
                 self.layers[lid].attn, vllm_config.cache_config, cfg.depth
             )
-            raw_core = None if cfg.disable_lora else bundle.core_lora.get(lid)
+            raw_core = None if (cfg.disable_lora or cfg.zero) else bundle.core_lora.get(lid)
             if raw_core is not None:
                 _install_attention_hooks(self.layers[lid].attn)
                 _install_shared_expert_hooks(
@@ -951,7 +1028,7 @@ def register() -> None:
                     expect_shared_lora=raw_core.has_shared_expert_lora(),
                 )
 
-        if not cfg.disable_lora:
+        if not cfg.disable_lora and not cfg.zero:
             for lid in range(max(bundle.core_end, self.start_layer), self.end_layer):
                 if lid in bundle.coda_lora:
                     _install_attention_hooks(self.layers[lid].attn)
@@ -986,6 +1063,17 @@ def register() -> None:
             else torch.bfloat16
         )
 
+        sample_attn = sample_layer.attn
+        sample_shexp = getattr(sample_layer.ffn, "shared_experts", None)
+        wq_b_parts = _tp_gather_int(sample_attn.n_local_heads * sample_attn.head_dim, tp_size)
+        wo_a_parts = _tp_gather_int(sample_attn.n_local_groups, tp_size)
+        wo_b_parts = _tp_gather_int(sample_attn.n_local_groups * sample_attn.o_lora_rank, tp_size)
+        shexp_parts = (
+            _tp_gather_int(sample_shexp.gate_up_proj.output_size_per_partition // 2, tp_size)
+            if sample_shexp is not None
+            else None
+        )
+
         def bind_layer(lid: int, raw: LayerLoRA) -> None:
             layer = self.layers[lid]
             attn = layer.attn
@@ -1010,12 +1098,17 @@ def register() -> None:
                 device=device,
                 lora_dtype=lora_dtype,
                 q_lora_rank=int(attn.q_lora_rank),
+                lora_round=bundle.lora_round,
+                wq_b_part_sizes=wq_b_parts,
+                wo_a_part_groups=wo_a_parts,
+                wo_b_part_sizes=wo_b_parts,
+                shexp_part_sizes=shexp_parts,
             )
             attn._dsv41_lora = sharded
             if shexp is not None:
                 shexp._dsv41_lora = sharded
 
-        if not cfg.disable_lora:
+        if not cfg.disable_lora and not cfg.zero:
             for lid, raw in bundle.core_lora.items():
                 if self.start_layer <= lid < self.end_layer:
                     bind_layer(lid, raw)

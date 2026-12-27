@@ -279,6 +279,7 @@ def test_frozen_indexer_matches_installed_reference_selection(length, topk, bloc
     assert tree_flatten(indexer.trainable_parameters()) == []
 
 
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal trellis kernel")
 def test_recompute_with_shared_index_state_preserves_adapter_and_kv_gradients(tmp_path):
     from test_block_training import Dense, make_block
     from test_streaming_moe import make_checkpoint

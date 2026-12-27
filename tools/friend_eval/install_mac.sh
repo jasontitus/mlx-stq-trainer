@@ -99,7 +99,7 @@ FOUND_270="$(find_existing_pack "DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw" || t
 if has_pack_files "$STQ_PACK"; then
   echo "[dsv41-loop] Reusing existing STQ pack at $STQ_PACK (0 GB re-downloaded!)"
   STQ_REPO=""
-elif [ "$QUANT" = "2.7bpw" ] || [ "$QUANT" = "2.7" ]; then
+elif [ "$QUANT" = "2.7bpw" ] || [ "$QUANT" = "2.7" ] || [ "$QUANT" = "2.72bpw" ] || [ "$QUANT" = "2.72" ]; then
   if [ "$RAM_GB" -lt 128 ] && [ "${FORCE_QUANT:-0}" != "1" ]; then
     echo "ERROR: STQ-2.7bpw is a 256 GB tier pack (~465 GB on disk) and detected RAM is ${RAM_GB} GB." >&2
     echo "       Use default 1.75bpw (omit QUANT), or set FORCE_QUANT=1 to override." >&2
@@ -110,6 +110,9 @@ elif [ "$QUANT" = "2.7bpw" ] || [ "$QUANT" = "2.7" ]; then
 elif [ "$QUANT" = "1.75bpw" ] || [ "$QUANT" = "1.75" ]; then
   STQ_REPO="beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw"
   STQ_PACK="${STQ_PACK:-${FOUND_175:-$HOME/.sushi/models/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw}}"
+elif [ "$QUANT" != "auto" ]; then
+  echo "ERROR: unknown QUANT='$QUANT' (expected auto, 1.75bpw, or 2.7bpw)" >&2
+  exit 2
 elif [ -n "$FOUND_270" ] && [ "$RAM_GB" -ge 128 ] && [ -z "$STQ_PACK" ]; then
   echo "[dsv41-loop] Found existing 2.7-bpw STQ pack at $FOUND_270 (0 GB re-downloaded!)"
   STQ_REPO="beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw"

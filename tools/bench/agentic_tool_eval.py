@@ -2105,12 +2105,30 @@ TASKS: list[dict[str, Any]] = [
 ]
 
 
+MAX_TOOL_FILE_BYTES = 256 << 10
+SEARCH_TIMEOUT_S = 2.0
+
+
+def _force_rmtree(path: pathlib.Path) -> None:
+    import shutil
+
+    def _onerr(func, p, _exc):
+        try:
+            os.chmod(p, 0o700)
+            func(p)
+        except OSError:
+            pass
+
+    shutil.rmtree(path, onerror=_onerr)
+
+
 def _run_edited_code(test: str, cwd: pathlib.Path, *args: str) -> tuple[bool, str]:
     """(the test program ran to its end and exited with 0, output). Edited code that exits with 0 on import must not
     count as a passed test. Code that hangs has failed: its timeout must not escape and end the whole run."""
-    test, mark = with_end_marker(test)
+    boot = "import os as _os, sys as _sys; _sys.path.insert(0, _os.getcwd())\n"
+    test, mark = with_end_marker(boot + test)
     try:
-        proc = run_untrusted([sys.executable, "-c", test, *args], work=cwd, capture_output=True, text=True,
+        proc = run_untrusted([sys.executable, "-I", "-c", test, *args], work=cwd, capture_output=True, text=True,
                              errors="replace", timeout=TEST_TIMEOUT_S)
     except subprocess.TimeoutExpired:
         return False, f"timeout: still running after {TEST_TIMEOUT_S} s"
@@ -2167,38 +2185,99 @@ def _parse_tool_call(text: str) -> dict[str, Any] | None:
 
 
 def _safe_rel(root: pathlib.Path, rel: str) -> pathlib.Path:
-    p = (root / rel).resolve()
-    if p != root.resolve() and root.resolve() not in p.parents:
+    root_res = root.resolve()
+    raw = root / rel
+    # Reject symlinks anywhere along the relative path before resolving
+    cur = root_res
+    for part in pathlib.Path(rel).parts:
+        if part in ("", "."):
+            continue
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"symlinks are not allowed in workspace: {rel}")
+    p = raw.resolve()
+    if p != root_res and root_res not in p.parents:
         raise ValueError(f"path escapes workspace: {rel}")
-    if p.exists() and not p.is_file():
+    if p.is_symlink() or (p.exists() and not p.is_file()):
         raise ValueError(f"not a regular file: {rel}")
     return p
+
+
+def _search_code_bounded(root: pathlib.Path, pat_str: str) -> str:
+    if len(pat_str) > 512:
+        raise ValueError("search pattern exceeds 512 chars")
+    files_data: list[tuple[str, str]] = []
+    for p in sorted(root.rglob("*.py")):
+        if "__pycache__" in p.parts or p.is_symlink() or not p.is_file():
+            continue
+        if p.stat().st_size > MAX_TOOL_FILE_BYTES:
+            continue
+        rel_p = p.relative_to(root)
+        if any((root / pathlib.Path(*rel_p.parts[: i + 1])).is_symlink() for i in range(len(rel_p.parts))):
+            continue
+        files_data.append((str(rel_p), p.read_text(errors="replace")))
+    stripped_escapes = re.sub(r"\\.", "", pat_str)
+    if any(q in stripped_escapes for q in ("*", "+", "?", "{")):
+        script = (
+            "import json, re, sys\n"
+            "payload = json.loads(sys.stdin.read())\n"
+            "pat = re.compile(payload['pat'])\n"
+            "hits = []\n"
+            "for rel, txt in payload['files']:\n"
+            "    for ln_no, ln in enumerate(txt.splitlines(), 1):\n"
+            "        if pat.search(ln):\n"
+            "            hits.append(f'{rel}:{ln_no}: {ln}')\n"
+            "            if len(hits) >= 80: break\n"
+            "    if len(hits) >= 80: break\n"
+            "sys.stdout.write('\\n'.join(hits) or '(no matches)')\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", script],
+            input=json.dumps({"pat": pat_str, "files": files_data}),
+            capture_output=True,
+            text=True,
+            timeout=SEARCH_TIMEOUT_S,
+        )
+        if proc.returncode != 0:
+            raise ValueError(proc.stderr.strip().splitlines()[-1] if proc.stderr.strip() else "invalid regex")
+        return proc.stdout
+    pat = re.compile(pat_str)
+    hits = []
+    for rel, txt in files_data:
+        for ln_no, ln in enumerate(txt.splitlines(), 1):
+            if pat.search(ln):
+                hits.append(f"{rel}:{ln_no}: {ln}")
+                if len(hits) >= 80:
+                    return "\n".join(hits)
+    return "\n".join(hits) or "(no matches)"
 
 
 def _exec_tool(root: pathlib.Path, call: dict[str, Any]) -> tuple[str, bool]:
     t = call.get("tool")
     try:
         if t == "list_files":
-            files = sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file() and "__pycache__" not in p.parts)
-            return "\n".join(files), False
-        if t == "read_file":
-            p = _safe_rel(root, str(call["path"]))
-            return p.read_text(), False
-        if t == "search_code":
-            pat = re.compile(str(call["pattern"]))
-            hits = []
-            for p in sorted(root.rglob("*.py")):
-                # tested code can leave links and pipes behind: never follow one out of the workspace, or block on it
+            files = []
+            for p in root.rglob("*"):
                 if "__pycache__" in p.parts or p.is_symlink() or not p.is_file():
                     continue
-                for ln_no, ln in enumerate(p.read_text().splitlines(), 1):
-                    if pat.search(ln):
-                        hits.append(f"{p.relative_to(root)}:{ln_no}: {ln}")
-            return ("\n".join(hits[:80]) or "(no matches)"), False
+                rel_p = p.relative_to(root)
+                if any((root / pathlib.Path(*rel_p.parts[: i + 1])).is_symlink() for i in range(len(rel_p.parts))):
+                    continue
+                files.append(str(rel_p))
+            return "\n".join(sorted(files)), False
+        if t == "read_file":
+            p = _safe_rel(root, str(call["path"]))
+            if p.stat().st_size > MAX_TOOL_FILE_BYTES:
+                raise ValueError(f"file exceeds {MAX_TOOL_FILE_BYTES} byte tool read limit: {call['path']}")
+            return p.read_text(errors="replace"), False
+        if t == "search_code":
+            return _search_code_bounded(root, str(call["pattern"])), False
         if t == "edit_file":
             p = _safe_rel(root, str(call["path"]))
             if p == root.resolve() / "test_public.py":
                 return "ERROR: test_public.py is the given test and cannot be edited; fix the code it tests", False
+            if p.exists() and p.stat().st_size > MAX_TOOL_FILE_BYTES:
+                raise ValueError(f"file exceeds {MAX_TOOL_FILE_BYTES} byte edit limit: {call['path']}")
             src = p.read_text()
             old, new = str(call["old"]), str(call["new"])
             if old not in src:
@@ -2238,30 +2317,39 @@ def self_test() -> None:
 
 
 def _chat_request(server: str, model: str, messages: list[dict[str, str]], max_tokens: int, timeout_s: float,
-                  effort: str = "medium") -> dict[str, Any]:
+                  effort: str = "medium", *, api_base: bool = False, api_key_file: str | None = None) -> dict[str, Any]:
+    is_off = effort in ("off", "none")
     payload = {
         "model": model,
         "messages": messages,
         "max_tokens": max_tokens,
         "temperature": 0.0,
         "seed": 42,
-        "reasoning_effort": effort,
+        "reasoning_effort": "none" if is_off else effort,
         # the V4.1 template reads enable_thinking (or thinking_mode); `thinking` is the key of older DeepSeek templates
-        "chat_template_kwargs": {"thinking": True, "enable_thinking": True},
+        "chat_template_kwargs": {"thinking": not is_off, "enable_thinking": not is_off},
     }
+    headers = {"Content-Type": "application/json"}
+    if api_key_file:
+        headers["Authorization"] = "Bearer " + pathlib.Path(api_key_file).expanduser().read_text().strip()
+    url = f"{server.rstrip('/')}/chat/completions" if api_base else f"{server.rstrip('/')}/v1/chat/completions"
     req = urllib.request.Request(
-        f"{server.rstrip('/')}/v1/chat/completions",
+        url,
         data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json"},
+        headers=headers,
     )
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        return json.loads(resp.read())
+        out = json.loads(resp.read())
+    if not (isinstance(out, dict) and out.get("choices")):
+        raise RuntimeError(f"HTTP 200 without choices: {json.dumps(out)[:500]}")
+    return out
 
 
 def run_one_task(task: dict[str, Any], server: str, model: str, max_turns: int, max_tokens: int, timeout_s: float,
-                 effort: str = "medium") -> dict[str, Any]:
+                 effort: str = "medium", *, api_base: bool = False, api_key_file: str | None = None) -> dict[str, Any]:
     t0 = time.perf_counter()
-    with tempfile.TemporaryDirectory() as td:
+    td = tempfile.mkdtemp(prefix="agentic_ws_")
+    try:
         root = pathlib.Path(td)
         for rel, content in task["files"].items():
             fp = root / rel
@@ -2278,11 +2366,12 @@ def run_one_task(task: dict[str, Any], server: str, model: str, max_turns: int, 
         turns = 0
         finished_cleanly = False
         err_msg = None
+        req_kw = {"api_base": api_base, "api_key_file": api_key_file} if (api_base or api_key_file) else {}
         for turn in range(1, max_turns + 1):
             turns = turn
             try:
                 resp = _chat_request(server, model, messages, max_tokens=max_tokens, timeout_s=timeout_s,
-                                     effort=effort)
+                                     effort=effort, **req_kw)
                 msg = resp["choices"][0]["message"]
             except Exception as e:  # noqa: BLE001 - the server failed, not the model: the task is not scored
                 err_msg = f"{type(e).__name__}: {e}"
@@ -2334,6 +2423,8 @@ def run_one_task(task: dict[str, Any], server: str, model: str, max_turns: int, 
             "error": None,
             "hidden_log": "" if hid_ok else hid_log[:500],
         }
+    finally:
+        _force_rmtree(pathlib.Path(td))
 
 
 def main() -> None:
@@ -2345,10 +2436,12 @@ def main() -> None:
     ap.add_argument("--max-turns", type=int, default=8)
     ap.add_argument("--max-tokens", type=int, default=16384,
                     help="per turn, the reasoning included (16384 fits medium effort; give high effort 32768)")
-    ap.add_argument("--effort", default="medium", help="reasoning_effort of every request (low, medium, high, max)")
+    ap.add_argument("--effort", default="medium", help="reasoning_effort of every request (low, medium, high, max, off)")
     ap.add_argument("--concurrency", type=int, default=16)
     ap.add_argument("--request-timeout", type=float, default=1800.0)
     ap.add_argument("--out", default="")
+    ap.add_argument("--api-base", action="store_true", help="--server already ends in /v1")
+    ap.add_argument("--api-key-file", default=None, help="file holding a bearer token")
     ap.add_argument("--allow-unsandboxed", action="store_true", help="run the model's code even where no sandbox works: "
                     "it can then read your files and use the network")
     args = ap.parse_args()
@@ -2357,6 +2450,9 @@ def main() -> None:
     if args.self_test:
         self_test()
         return
+
+    if not args.out:
+        ap.error("--out is required unless --self-test is set")
 
     out_dir = pathlib.Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2367,7 +2463,7 @@ def main() -> None:
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.concurrency)) as ex:
         futs = {
             ex.submit(run_one_task, t, args.server, args.model, args.max_turns, args.max_tokens, args.request_timeout,
-                      args.effort): t["task_id"]
+                      args.effort, api_base=args.api_base, api_key_file=args.api_key_file): t["task_id"]
             for t in TASKS
         }
         for fut in concurrent.futures.as_completed(futs):

@@ -3,6 +3,7 @@
 import json
 import os
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,10 +28,21 @@ def tail(path, size=12000):
         return ""
 
 
+def _require_nonempty_str(value, field):
+    raw = value.get(field)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"Provide a non-empty {field}")
+    return raw
+
+
 class StudioState:
     def __init__(self, directory):
         self.directory = Path(directory)
-        self.directory.mkdir(parents=True, exist_ok=True)
+        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(self.directory, 0o700)
+        except OSError:
+            pass
         self.token = secrets.token_urlsafe(32)
         self.lock = threading.RLock()
         self.process = None
@@ -53,6 +65,8 @@ class StudioState:
             result["log"] = tail(self.log) if self.log else ""
             if self.project and (self.project / "project.json").exists():
                 manifest = json.loads((self.project / "project.json").read_text())
+                if manifest.get("format") != "exl3-sft-project-v1":
+                    raise ValueError("Project manifest format is not exl3-sft-project-v1")
                 result["project_status"] = manifest["status"]
                 result["data"] = manifest["data"]
                 result["config"] = manifest["config"]
@@ -77,14 +91,18 @@ class StudioState:
             if action == "stop":
                 if not self.project or not self.running() or self.job != "train":
                     raise ValueError("No active training job to stop")
-                (self.project / "stop.request").touch()
+                stop = self.project / "stop.request"
+                now_ns = time.time_ns()
+                stop.touch()
+                os.utime(stop, ns=(now_ns, now_ns))
                 return {
                     "message": "Stop requested. The current update will finish and save a checkpoint."
                 }
             if self.running():
                 raise ValueError("A job is already running; wait or request a safe stop")
             if action == "open":
-                project = Path(value["project"]).expanduser().resolve()
+                proj_raw = _require_nonempty_str(value, "project")
+                project = Path(proj_raw).expanduser().resolve()
                 manifest = json.loads((project / "project.json").read_text())
                 if manifest.get("format") != "exl3-sft-project-v1":
                     raise ValueError("Choose an EXL3 SFT project")
@@ -95,8 +113,11 @@ class StudioState:
             if action == "prepare":
                 from .sft import SFTConfig
 
+                proj_raw = _require_nonempty_str(value, "project")
+                model_raw = _require_nonempty_str(value, "model")
+                data_raw = _require_nonempty_str(value, "data")
                 config = SFTConfig(
-                    output_dir=value["project"],
+                    output_dir=proj_raw,
                     max_steps=value.get("steps", 2),
                     max_length=value.get("max_length"),
                     chunk_size=value.get("chunk_size", 512),
@@ -115,23 +136,21 @@ class StudioState:
                     response_column=value.get("response_column") or None,
                     group_column=value.get("group_column") or None,
                 )
+                candidate = Path(config.output_dir)
+                if candidate.exists():
+                    raise ValueError(
+                        "New projects need a new directory. Use Open existing for an existing project."
+                    )
                 import dataclasses
 
                 config_file = self.directory / f"config-{stamp}.json"
                 write_json(config_file, dataclasses.asdict(config))
-                self.project = Path(config.output_dir)
-                if self.project.exists():
-                    raise ValueError(
-                        "New projects need a new directory. Use Open existing for an existing project."
-                    )
+                self.project = candidate
                 command = [
                     "finetune",
-                    "--model",
-                    value["model"],
-                    "--data",
-                    value["data"],
-                    "--output",
-                    str(self.project),
+                    f"--model={model_raw}",
+                    f"--data={data_raw}",
+                    f"--output={self.project}",
                     "--config",
                     str(config_file),
                     "--prepare-only",
@@ -175,20 +194,23 @@ class StudioState:
                                 else {key: saved[key] for key in RESOURCE_FIELDS if key in saved}
                             )
                             resources = resolve_resources(**(options | value["resources"]))
-                            command += [
-                                part
-                                for key, item in resources.items()
-                                if item is not None
-                                for part in ("--" + key.replace("_", "-"), str(item))
-                            ]
+                            for key, item in resources.items():
+                                if item is None:
+                                    continue
+                                flag = "--" + key.replace("_", "-")
+                                if key == "prefix_disk_cache" or str(item).startswith("-"):
+                                    command.append(f"{flag}={item}")
+                                else:
+                                    command.extend((flag, str(item)))
                 elif action == "compare":
                     command = ["compare", str(self.project)]
                 elif action == "chat":
                     if not isinstance(value.get("prompt"), str) or not value["prompt"].strip():
                         raise ValueError("Enter a prompt")
-                    command = ["chat", str(self.project), "--prompt", value["prompt"]]
+                    command = ["chat", str(self.project), f"--prompt={value['prompt']}"]
                 else:
-                    command = ["export-adapter", str(self.project), "--output", value["output"]]
+                    out_raw = _require_nonempty_str(value, "output")
+                    command = ["export-adapter", str(self.project), f"--output={out_raw}"]
             else:
                 raise ValueError("Unknown action")
             if any(not isinstance(part, str) for part in command):
@@ -313,4 +335,6 @@ def serve(*, port=0, open_browser=True):
             )
     finally:
         server.server_close()
+        if not state.running():
+            shutil.rmtree(state.directory, ignore_errors=True)
     return 0

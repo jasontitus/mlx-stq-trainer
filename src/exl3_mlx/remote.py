@@ -37,9 +37,21 @@ def fetch_linear(repo, revision, shard, key, output, *, max_bytes=32 << 20):
     payload plus a header capped at 16 MiB. Does not access credentials or execute
     repository code. Fails before payload retrieval if a matrix exceeds the budget.
     """
-    if not re.fullmatch(r"[a-fA-F0-9]{40}", revision):
+    if not isinstance(repo, str) or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*", repo
+    ) or ".." in repo.split("/"):
+        raise ValueError("repo must be an owner/name Hugging Face repository identifier")
+    if (
+        not isinstance(shard, str)
+        or not shard
+        or shard.startswith("/")
+        or any(c in shard for c in ("\\", "?", "#", "\x00"))
+        or any(seg in ("", ".", "..") for seg in shard.split("/"))
+    ):
+        raise ValueError("shard must be a clean relative POSIX path")
+    if not isinstance(revision, str) or not re.fullmatch(r"[a-fA-F0-9]{40}", revision):
         raise ValueError("revision must be an immutable 40-character commit hash")
-    if max_bytes <= 0:
+    if type(max_bytes) is not int or max_bytes <= 0:
         raise ValueError("max_bytes must be positive")
     output = Path(output)
     provenance = output.with_suffix(".provenance.json")
@@ -52,6 +64,8 @@ def fetch_linear(repo, revision, shard, key, output, *, max_bytes=32 << 20):
     if not 2 <= length <= 16 << 20:
         raise ValueError("Invalid or excessive safetensors header size")
     header = json.loads(_range(url, 8, length))
+    if not isinstance(header, dict):
+        raise ValueError("Invalid safetensors header")
     suffixes = ("trellis", "suh", "svh", "su", "sv", "mul1", "mcg", "bias", "scale")
     names = [f"{key}.{s}" for s in suffixes if f"{key}.{s}" in header]
     if f"{key}.trellis" not in names:
@@ -65,10 +79,23 @@ def fetch_linear(repo, revision, shard, key, output, *, max_bytes=32 << 20):
     total = 0
     for name in names:
         spec = header[name]
-        a, b = spec["data_offsets"]
-        dtype = dtypes.get(spec["dtype"])
-        shape = spec["shape"]
-        if dtype is None or any(not isinstance(s, int) or s < 0 for s in shape):
+        if not isinstance(spec, dict):
+            raise ValueError(f"Invalid tensor spec: {name}")
+        offsets = spec.get("data_offsets")
+        if (
+            not isinstance(offsets, list)
+            or len(offsets) != 2
+            or any(type(v) is not int for v in offsets)
+        ):
+            raise ValueError(f"Invalid tensor offsets: {name}")
+        a, b = offsets
+        dtype = dtypes.get(spec.get("dtype"))
+        shape = spec.get("shape")
+        if (
+            dtype is None
+            or not isinstance(shape, list)
+            or any(type(s) is not int or s < 0 for s in shape)
+        ):
             raise ValueError(f"Unsupported dtype or shape: {name}")
         if not 0 <= a <= b or b - a != math.prod(shape) * dtype.itemsize:
             raise ValueError(f"Invalid tensor offsets: {name}")

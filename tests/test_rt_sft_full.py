@@ -16,6 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 import b20_r0_train as B  # noqa: E402
 from exl3_mlx import stqtrain as T  # noqa: E402
 
+if not Path(B.DDIFF_DEFAULT).is_file():
+    pytest.skip(f"requires external {B.DDIFF_DEFAULT}", allow_module_level=True)
 DD = B.load_ddiff(B.DDIFF_DEFAULT)
 B20_PREREG = {"objective": "sft_diff", "layers": [21, 39], "boundary": 20, "frozen_spec_layers": [20],
               "sites": "wq_a,wq_b,wkv,wo_a,wo_b,w1,w2,w3", "rank": 64, "alpha": 128.0, "lr_choices": (1e-4, 3e-4),

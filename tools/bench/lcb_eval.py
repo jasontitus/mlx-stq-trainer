@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import functools
 import io
 import json
@@ -33,6 +34,8 @@ import pickle
 import random
 import re
 import secrets
+import shutil
+import signal
 import site
 import subprocess
 import sys
@@ -45,7 +48,8 @@ from pathlib import Path
 from typing import Optional
 
 REASONING_TAIL = 3000  # chars of reasoning kept per result
-CODE_BLOCK_RE = re.compile(r"```(?:python)?\s*\n(.*?)```", re.DOTALL)
+CODE_BLOCK_RE = re.compile(r"```(?:python3?|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+INLINE_THINK_RE = re.compile(r"^\s*<think>(.*?)</think>\s*(.*)$", re.DOTALL)
 LCB_IMPORTS = (
     "from typing import *\n"
     "import math, sys, os, re, json, bisect, heapq, collections, itertools, functools\n"
@@ -54,13 +58,13 @@ LCB_IMPORTS = (
     "from itertools import accumulate, combinations, permutations, product, groupby\n"
     "sys.setrecursionlimit(200000)\n"
 )
-SANDBOX = ("(version 1)(allow default)(deny network*)(deny file-write*)"
+SANDBOX = ("(version 1)(allow default)(deny network*)(deny file-write*)(deny signal (target others))"
            "(allow file-write* (subpath \"/private/tmp\") (subpath \"/private/var/folders\") (literal \"/dev/null\"))")
 
 
 ALLOW_ENV = "LCB_ALLOW_UNSANDBOXED"
-# what generated code may see of our environment: nothing that can hold a secret
-ENV_KEEP = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "LD_LIBRARY_PATH", "PYTHONPATH",
+# what generated code may see of our environment: nothing that can hold a secret or user module path
+ENV_KEEP = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "LD_LIBRARY_PATH",
             "PYTHONHASHSEED", "PYTHONUTF8", "PYTHONIOENCODING", "PYTHONDONTWRITEBYTECODE")
 
 
@@ -123,7 +127,7 @@ def _sandbox_argv(kind, argv, read=(), work=None):
         profile = SANDBOX
         if work is not None:  # the real path: /var and /tmp are links into /private
             real = str(Path(work).resolve()).replace("\\", "\\\\").replace('"', '\\"')
-            profile = ("(version 1)(allow default)(deny network*)(deny file-write*)"
+            profile = ("(version 1)(allow default)(deny network*)(deny file-write*)(deny signal (target others))"
                        f"(allow file-write* (subpath \"{real}\") (literal \"/dev/null\"))")
         return ["/usr/bin/sandbox-exec", "-p", profile, *argv]
     return list(argv)
@@ -152,7 +156,7 @@ def _probe(workspace=False):
         ws, beside = Path(td) / "ws", Path(td).resolve() / "beside"
         ws.mkdir()
         try:
-            p = subprocess.run(_sandbox_argv(kind, [sys.executable, "-c", _TRIAL, *([str(beside)] if workspace else [])],
+            p = subprocess.run(_sandbox_argv(kind, [sys.executable, "-I", "-c", _TRIAL, *([str(beside)] if workspace else [])],
                                              work=ws if workspace else None),
                                capture_output=True, text=True, timeout=60, env=_clean_env(), cwd=ws,
                                stdin=subprocess.DEVNULL)
@@ -191,12 +195,75 @@ def run_untrusted(argv, *, read=(), work=None, **kw):
     kind = sandbox_kind(work is not None)
     if kind is None and os.environ.get(ALLOW_ENV) != "1":
         require_sandbox(workspace=work is not None)  # raises
-    if work is not None:
-        kw["cwd"] = str(work)
-    if "input" not in kw:
+    input_data = kw.pop("input", None)
+    timeout = kw.pop("timeout", None)
+    check = kw.pop("check", False)
+    if kw.pop("capture_output", False):
+        kw["stdout"] = subprocess.PIPE
+        kw["stderr"] = subprocess.PIPE
+    if input_data is not None:
+        kw["stdin"] = subprocess.PIPE
+    else:
         kw.setdefault("stdin", subprocess.DEVNULL)
-    # its own session: from the operator's terminal a program could type into the shell (TIOCSTI), past any sandbox
-    return subprocess.run(_sandbox_argv(kind, argv, read, work), env=_clean_env(), start_new_session=True, **kw)
+    env = _clean_env()
+    cmd = _sandbox_argv(kind, argv, read, work)
+    def _cleanup_td(path: str) -> None:
+        def _onerror(func, p, _exc):
+            try:
+                os.chmod(os.path.dirname(p), 0o700)
+                os.chmod(p, 0o700)
+                func(p)
+            except OSError:
+                pass
+        shutil.rmtree(path, onerror=_onerror)
+
+    with contextlib.ExitStack() as stack:
+        if work is not None:
+            kw["cwd"] = str(work)
+        else:
+            td = tempfile.mkdtemp(prefix="lcb_run_")
+            stack.callback(_cleanup_td, td)
+            kw.setdefault("cwd", td)
+            if kind != "bwrap":
+                env["TMPDIR"] = td
+        # its own session: from the operator's terminal a program could type into the shell (TIOCSTI), past any sandbox
+        proc = subprocess.Popen(cmd, env=env, start_new_session=True, **kw)
+        try:
+            out, err = proc.communicate(input=input_data, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            try:
+                proc.communicate(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    if stream is not None:
+                        with contextlib.suppress(OSError):
+                            stream.close()
+                proc.wait()
+            raise
+        except BaseException:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    with contextlib.suppress(OSError):
+                        stream.close()
+            proc.wait()
+            raise
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+    res = subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+    if check and res.returncode != 0:
+        raise subprocess.CalledProcessError(res.returncode, cmd, output=out, stderr=err)
+    return res
 
 
 def with_end_marker(source):
@@ -344,28 +411,50 @@ def grade_livecodebench(item: dict, code: Optional[str], timeout_s: float = 12.0
         fn_name = meta.get("func_name")
         if not fn_name:
             return False
-        runner = (past_clean_exit(LCB_IMPORTS + code + "\n") + "import io as _io, json as _json, math as _math\n"
-                  + "def _eq(g, e):\n"
-                  + "    if isinstance(g, tuple): g = list(g)\n"
-                  + "    if isinstance(e, float) and isinstance(g, (int, float)) and not isinstance(g, bool):\n"
-                  + "        return _math.isfinite(g) and _math.isclose(float(g), e, rel_tol=1e-5, abs_tol=1e-5)\n"
-                  + "    if isinstance(e, list) and isinstance(g, list) and len(e) == len(g):\n"
-                  + "        return all(_eq(x, y) for x, y in zip(g, e))\n"
-                  + "    return type(g) is type(e) and g == e if isinstance(e, bool) else g == e\n"
-                  + "_cases = _json.loads(_io.open(0, encoding='utf-8').read())\n"  # exit() has closed sys.stdin
-                  + "_sol = Solution() if 'Solution' in globals() else None\n"
-                  + f"_fn = getattr(_sol, {fn_name!r}, globals().get({fn_name!r}))\n"
-                  + "assert _fn is not None\n" + "for _tc in _cases:\n"
-                  + "    _args = [_json.loads(_l) for _l in _tc['input'].splitlines() if _l.strip()]\n"
-                  + "    _exp = _json.loads(_tc['output'])\n" + "    _got = _fn(*_args)\n"
-                  + "    assert _eq(_got, _exp), f'{_got!r} != {_exp!r}'\n")
+        src = LCB_IMPORTS + code + "\n"
+        runner = (
+            "def __lcb_main():\n"
+            "    import json as _json, math as _math, sys as _sys\n"
+            "    globals().pop('__lcb_main', None)\n"
+            "    with open(_sys.argv.pop(1), encoding='utf-8') as _cf:\n"
+            "        _cases = _json.load(_cf)\n"
+            "    try:\n"
+            f"        exec(compile({src!r}, '<answer>', 'exec'), globals())\n"
+            "    except SystemExit as _e:\n"
+            "        if _e.code not in (None, 0): raise\n"
+            "    def _eq(g, e):\n"
+            "        if isinstance(g, tuple): g = list(g)\n"
+            "        if isinstance(e, bool) or isinstance(g, bool):\n"
+            "            return type(g) is type(e) and g == e\n"
+            "        if isinstance(e, float) and isinstance(g, (int, float)):\n"
+            "            return _math.isfinite(g) and _math.isclose(float(g), e, rel_tol=1e-5, abs_tol=1e-5)\n"
+            "        if isinstance(e, list) and isinstance(g, list) and len(e) == len(g):\n"
+            "            return all(_eq(x, y) for x, y in zip(g, e))\n"
+            "        return g == e\n"
+            "    _sol_cls = globals().get('Solution')\n"
+            "    _has_sol = isinstance(_sol_cls, type)\n"
+            "    for _tc in _cases:\n"
+            "        _sol = _sol_cls() if _has_sol else None\n"
+            f"        _fn = getattr(_sol, {fn_name!r}, globals().get({fn_name!r}))\n"
+            "        assert _fn is not None\n"
+            "        _args = [_json.loads(_l) for _l in _tc['input'].splitlines() if _l.strip()]\n"
+            "        _exp = _json.loads(_tc['output'])\n"
+            "        _got = _fn(*_args)\n"
+            "        assert _eq(_got, _exp), f'{_got!r} != {_exp!r}'\n"
+            "__lcb_main()\n"
+        )
         runner, mark = with_end_marker(runner)
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as cf:
+            json.dump(tests, cf)
+            cases_path = cf.name
         try:
-            proc = run_untrusted([sys.executable, "-c", runner], input=json.dumps(tests), capture_output=True,
-                                 text=True, timeout=timeout_s + start)
+            proc = run_untrusted([sys.executable, "-I", "-c", runner, cases_path], read=[cases_path],
+                                 capture_output=True, text=True, timeout=timeout_s + start)
             return reached_end(proc, mark)
         except Exception:
             return False
+        finally:
+            Path(cases_path).unlink(missing_ok=True)
     with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
         tf.write(LCB_IMPORTS + code + "\n")
         script_path = tf.name
@@ -377,7 +466,7 @@ def grade_livecodebench(item: dict, code: Optional[str], timeout_s: float = 12.0
             if rem <= 0.1:
                 return False
             deadline += start
-            proc = run_untrusted([sys.executable, script_path], read=[script_path], input=tc["input"],
+            proc = run_untrusted([sys.executable, "-I", script_path], read=[script_path], input=tc["input"],
                                  capture_output=True, text=True, timeout=min(per_case_to, rem) + start)
             if proc.returncode != 0 or not _stdout_matches(proc.stdout, tc["output"]):
                 return False
@@ -428,7 +517,10 @@ def _auth_headers(a):
 def chat(server, model, prompt, a):
     payload = {"model": model, "messages": [{"role": "user", "content": prompt}], "max_tokens": a.max_tokens,
                "temperature": a.temperature, "top_p": a.top_p, "seed": a.seed, "stream": False}
-    if a.effort:
+    if a.effort in ("off", "none"):
+        payload["reasoning_effort"] = "none"
+        payload["chat_template_kwargs"] = {"thinking": False, "enable_thinking": False}
+    elif a.effort:
         payload["reasoning_effort"] = a.effort
     req = urllib.request.Request(server.rstrip("/") + "/chat/completions" if a.api_base else
                                  server.rstrip("/") + "/v1/chat/completions", data=json.dumps(payload).encode(),
@@ -531,10 +623,14 @@ def main(argv=None):
         ap.error("--problems is required")
     items = [json.loads(x) for x in Path(a.problems).read_text().splitlines() if x.strip()]
     if a.select:
+        if not a.select_out:
+            ap.error("--select-out is required with --select")
         ids = select_subset(items, a.select, a.select_seed)
         Path(a.select_out).write_text("".join(i + "\n" for i in ids))
         print(f"{len(ids)} ids -> {a.select_out}")
         return
+    if not a.out:
+        ap.error("--out is required")
     if a.ids:  # run in the ids file's order (a subset listed first is finished first), each id once
         order = list(dict.fromkeys(Path(a.ids).read_text().split()))
         by_id = {it["question_id"]: it for it in items}
@@ -583,13 +679,15 @@ def main(argv=None):
         k, it = k_it
         t0 = time.perf_counter()
         resp, err = None, None
-        for attempt in range(max(1, a.retries + 1)):
+        max_attempts = max(1, a.retries + 1)
+        for attempt in range(max_attempts):
             try:
                 resp, err = chat(a.server, model, build_lcb_prompt(it), a), None
                 break
             except Exception as e:  # noqa: BLE001 - retried with backoff; never scored as a wrong answer
                 err = repr(e)
-                time.sleep(min(120, 10 * 2 ** attempt))
+                if attempt + 1 < max_attempts:
+                    time.sleep(min(120, 10 * 2 ** attempt))
         wall = time.perf_counter() - t0
         if err is not None:  # not a result: logged and left for the next resume
             with lock:
@@ -601,8 +699,12 @@ def main(argv=None):
         choice = resp["choices"][0]
         msg = choice.get("message") or {}
         content = msg.get("content") or ""
-        code = extract_code(content, thinking=False)
         reasoning = msg.get("reasoning_content") or ""
+        if not reasoning and "<think>" in content and "</think>" in content:
+            m = INLINE_THINK_RE.match(content)
+            if m:
+                reasoning, content = m.group(1), m.group(2)
+        code = extract_code(content, thinking=False)
         with grade_lock:  # one grader at a time: the per-problem wall-clock budget must not depend on --concurrency
             passed = grade_livecodebench(it, code)
             passed_lenient, lenient_src = lenient_pass(it, content, reasoning, passed)

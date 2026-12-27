@@ -162,24 +162,25 @@ Options:
 EOF
 }
 
+require_val() { [ "$1" -ge 2 ] || { echo "Missing value for $2" >&2; usage; exit 2; }; }
 while [ $# -gt 0 ]; do
   case "$1" in
-    --ckpt)       CKPT_ARG="$2"; shift 2 ;;
-    --quant)      QUANT="$2"; shift 2 ;;
-    --suite)      SUITE="$2"; shift 2 ;;
-    --cd)         CD_MODE="$2"; shift 2 ;;
-    --omega)      OMEGA="$2"; shift 2 ;;
-    --effort)     EFFORT_LIST="$2"; shift 2 ;;
-    --endpoint)   ENDPOINT="$2"; shift 2 ;;
-    --arm-label)  ARM_LABEL="$2"; shift 2 ;;
-    --concurrency) CONCURRENCY_ARG="$2"; shift 2 ;;
-    --backend)    BACKEND="$2"; shift 2 ;;
-    --workers)    WORKERS="$2"; shift 2 ;;
-    --shard)      SHARD="$2"; shift 2 ;;
-    --tp)         VLLM_TP="$2"; shift 2 ;;
-    --max-tokens) MAX_TOKENS="$2"; shift 2 ;;
-    --out)        OUT_ROOT="$2"; shift 2 ;;
-    -h|--help)    usage; exit 0 ;;
+    --ckpt)        require_val "$#" "$1"; CKPT_ARG="$2"; shift 2 ;;
+    --quant)       require_val "$#" "$1"; QUANT="$2"; shift 2 ;;
+    --suite)       require_val "$#" "$1"; SUITE="$2"; shift 2 ;;
+    --cd)          require_val "$#" "$1"; CD_MODE="$2"; shift 2 ;;
+    --omega)       require_val "$#" "$1"; OMEGA="$2"; shift 2 ;;
+    --effort)      require_val "$#" "$1"; EFFORT_LIST="$2"; shift 2 ;;
+    --endpoint)    require_val "$#" "$1"; ENDPOINT="$2"; shift 2 ;;
+    --arm-label)   require_val "$#" "$1"; ARM_LABEL="$2"; shift 2 ;;
+    --concurrency) require_val "$#" "$1"; CONCURRENCY_ARG="$2"; shift 2 ;;
+    --backend)     require_val "$#" "$1"; BACKEND="$2"; shift 2 ;;
+    --workers)     require_val "$#" "$1"; WORKERS="$2"; shift 2 ;;
+    --shard)       require_val "$#" "$1"; SHARD="$2"; shift 2 ;;
+    --tp)          require_val "$#" "$1"; VLLM_TP="$2"; shift 2 ;;
+    --max-tokens)  require_val "$#" "$1"; MAX_TOKENS="$2"; shift 2 ;;
+    --out)         require_val "$#" "$1"; OUT_ROOT="$2"; shift 2 ;;
+    -h|--help)     usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; usage; exit 2 ;;
   esac
 done
@@ -649,6 +650,10 @@ elif [ "$BACKEND" = "sushi" ]; then
     # Default to 1 worker so M3 Ultra's single Metal GPU gets 100% uncontended bandwidth & accurate Tok/s
     WORKERS=1
   fi
+  if ! [[ "$WORKERS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "FATAL: --workers must be 'auto' or a positive integer >= 1 (got '$WORKERS')" >&2
+    exit 2
+  fi
   SUSHI_EXTRA_ARGS=(--no-update-check)
   if [ "$RAM_GB" -lt 96 ]; then
     SUSHI_EXTRA_ARGS+=(--no-vision)
@@ -835,6 +840,16 @@ else
     EXTRA_DIST=(--distributed-executor-backend ray)
   fi
 
+  case "${VLLM_TP:-}" in
+    1|2|4|8) ;;
+    *)
+      if [ "${FORCE_TP:-0}" != "1" ]; then
+        echo "FATAL: unsupported --tp '$VLLM_TP' (DeepSeek-V4.1-Flash-1017 wo_a_groups=8 requires TP in {1, 2, 4, 8})" >&2
+        exit 2
+      fi
+      ;;
+  esac
+
   # Detect unified-memory DGX Spark (128 GB = ~119 GiB MemTotal shared between CPU & GPU!):
   # At TP=4, DeepSeek-V4.1 has TWO Engram layers totaling 47.2 GiB/rank if cpu_offload=true (which + 78 GiB weights OOMs 128 GB!).
   # On <200 GiB unified-RAM nodes, use disk_offload=true (reads Engram from NVMe via preadv) + 0.80 util! At TP=8 too:
@@ -894,8 +909,9 @@ PY
 
   # Ranks on other nodes open the model at the same path (run_sparks_vllm_cluster.sh passes the nodes of a running Ray
   # cluster). No --inplace: a shard has its final name only once it is whole, so an interrupted copy is noticed.
+  MODEL_DIR_SQ="'${MODEL_DIR//\'/\'\\\'\'}'"
   for w in ${MODEL_SYNC_NODES:-}; do
-    { declare -f has_pack_files gib_left; cat <<'SH'; } | ssh -o BatchMode=yes -o ConnectTimeout=5 "$w" "bash -s -- '$MODEL_DIR'"
+    { declare -f has_pack_files gib_left; cat <<'SH'; } | ssh -o BatchMode=yes -o ConnectTimeout=5 "$w" "bash -s -- $MODEL_DIR_SQ"
 has_pack_files "$1" && exit 0
 d="$1"
 while [ ! -d "$d" ] && [ "$d" != / ]; do d="$(dirname "$d")"; done
@@ -915,7 +931,7 @@ SH
       exit 4
     else
       log "Copying $MODEL_DIR to Ray worker $w (~476 GB; --shared-fs skips this)..."
-      if ! ssh -o BatchMode=yes "$w" "mkdir -p '$MODEL_DIR'" \
+      if ! ssh -o BatchMode=yes "$w" "mkdir -p $MODEL_DIR_SQ" \
         || ! waited rsync -rLtW --partial-dir=.rsync-partial --exclude .cache --info=progress2 "$MODEL_DIR/" "$w:$MODEL_DIR/" < /dev/null; then
         echo "FATAL: could not copy the model to Ray worker $w. Every node needs it at $MODEL_DIR (500 GiB)." >&2
         exit 4

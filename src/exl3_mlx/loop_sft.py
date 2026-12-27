@@ -332,13 +332,18 @@ def rows_digest(sup, ret):
 
 
 def check_row(r):
-    """A multi-turn row's mask and spans must fit its ids: mask zero before loss_start, some supervised token after,
-    every think span inside the supervised span with its </think> before the end."""
+    """A row's loss_start, think_end/think_spans and optional loss_mask must fit its ids: mask zero before loss_start,
+    some supervised token after, every think span inside the supervised span with its </think> before the end."""
     ids, ls = r["input_ids"], int(r["loss_start"])
     if not 1 <= ls < len(ids):
         raise ValueError(f"row {r.get('id')}: loss_start {ls} outside [1, {len(ids)})")
     m = r.get("loss_mask")
     if m is None:
+        te = r.get("think_end")
+        if te is not None and not (ls <= int(te) < len(ids)):
+            raise ValueError(f"row {r.get('id')}: think_end {te} outside [{ls}, {len(ids)})")
+        if int(r.get("think_tokens", 0)) < 0:
+            raise ValueError(f"row {r.get('id')}: think_tokens {r.get('think_tokens')} < 0")
         return
     if len(m) != len(ids) or any(m[:ls]) or not any(m[ls:]):
         raise ValueError(f"row {r.get('id')}: loss_mask does not fit input_ids / loss_start")
@@ -374,7 +379,7 @@ def row_objective(r, cfg):
             rel = np.union1d(cand[::cfg.kl_stride], rel)
     if sup and cfg.stop_ce_mask_below:
         for _, e, k in spans:
-            if k < cfg.stop_ce_mask_below:
+            if k < cfg.stop_ce_mask_below and 0 <= e - ls < n:
                 ce_w[e - ls] = 0.0
     if sup and cfg.span_shares is not None and spans:
         if len(cfg.span_shares) != 3 or any(float(x) < 0.0 for x in cfg.span_shares) or sum(cfg.span_shares) <= 0.0:
@@ -406,7 +411,9 @@ def row_objective(r, cfg):
                 ce_w = new_w.astype(np.float32)
     stop_mask = np.zeros(n, bool)
     for a, e, _ in spans:
-        stop_mask[a - ls:e - ls] = True
+        r_a, r_e = max(0, a - ls), max(0, min(n, e - ls))
+        if r_a < r_e:
+            stop_mask[r_a:r_e] = True
     return {"ls": ls, "n": n, "sup": sup, "ce_w": ce_w, "rel": rel, "spans": spans, "stop_mask": stop_mask,
             "n_sup": n_sup}
 
@@ -428,7 +435,7 @@ class LoopSFT:
     """The training loop over an in-memory LoopModel (stem mode) and row lists (dicts with entry, input_ids,
     loss_start, kind, mode, think_end, think_tokens)."""
 
-    def __init__(self, model, sup_rows, ret_rows, cfg, out, *, log=print):
+    def __init__(self, model, sup_rows, ret_rows, cfg, out, *, log=print, resuming=False):
         if not model.stem:
             raise ValueError("loop SFT trains the stem layout (lora_mode='stem')")
         if not sup_rows:
@@ -443,12 +450,13 @@ class LoopSFT:
             sites = tuple(s.strip() for s in cfg.targets.split(",") if s.strip()) if cfg.targets else LP.block.SITES
             model.set_loop(model.new_loop(sites=sites))
         self.warmstart_info = None
-        if cfg.warmstart_loop:
-            self.warmstart_info = load_warmstart_loop(model, cfg.warmstart_loop)
-        if cfg.warmstart_entry:
-            einfo = load_warmstart_entry(model, cfg.warmstart_entry, min_gs=cfg.warmstart_entry_min_gs)
-            self.warmstart_info = {**(self.warmstart_info or {}), **einfo}
-        if cfg.tie_stream_gates:
+        if not resuming:
+            if cfg.warmstart_loop:
+                self.warmstart_info = load_warmstart_loop(model, cfg.warmstart_loop)
+            if cfg.warmstart_entry:
+                einfo = load_warmstart_entry(model, cfg.warmstart_entry, min_gs=cfg.warmstart_entry_min_gs)
+                self.warmstart_info = {**(self.warmstart_info or {}), **einfo}
+        if cfg.tie_stream_gates and not resuming:
             tied = LP.loop_to_tensors(model.loop)
             for k in list(tied):
                 if LP.is_gate_key(k):
@@ -470,8 +478,7 @@ class LoopSFT:
             raise ValueError(f"anchor_dropout {cfg.anchor_dropout} must be in [0, 1]")
         if int(cfg.freeze_lora_steps) < 0:
             raise ValueError(f"freeze_lora_steps {cfg.freeze_lora_steps} must be >= 0")
-        if cfg.lora_round:
-            LP.block.set_lora_round(cfg.lora_round)
+        LP.block.set_lora_round(cfg.lora_round or "trainer")
         if cfg.span_shares is not None:
             cfg.span_shares = tuple(float(x) for x in cfg.span_shares)
             if len(cfg.span_shares) != 3 or any(x < 0.0 for x in cfg.span_shares) or sum(cfg.span_shares) <= 0.0:
@@ -552,7 +559,7 @@ class LoopSFT:
             o = row_objective(r, cfg)
             ids, ls, n, sup = r["input_ids"], o["ls"], o["n"], o["sup"]
             w_kl = cfg.lam_kl * (0.5 if sup else 1.0)
-            want_kl = w_kl > 0 and (not sup or cfg.kl_on_all)
+            want_kl = w_kl > 0 and (not sup or cfg.kl_on_all) and (len(o["rel"]) > 0)
             thinks = bool(o["spans"])
             am = (o["ce_w"] > 0.0) if r.get("loss_mask") is not None else None
             ane_res = (
@@ -623,11 +630,12 @@ class LoopSFT:
         cfg = self.cfg
         for r in rows:
             sup = r.get("kind", "sup") == "sup"
-            if not sup and cfg.lam_kl > 0:
+            o = row_objective(r, cfg)
+            if not sup and cfg.lam_kl > 0 and len(o["rel"]) > 0:
                 return True
-            if sup and cfg.lam_kl > 0 and cfg.kl_on_all:
+            if sup and cfg.lam_kl > 0 and cfg.kl_on_all and len(o["rel"]) > 0:
                 return True
-            if cfg.lam_stop > 0 and bool(row_objective(r, cfg)["spans"]):
+            if cfg.lam_stop > 0 and bool(o["spans"]):
                 return True
             if sup and (not cfg.control) and cfg.prog_margin_w > 0.0:
                 return True
@@ -752,10 +760,15 @@ class LoopSFT:
                 continue
             grp = grp_fn(k)
             sq[grp] += float(np.sum((v / cfg.rows_per_step) ** 2))
-        new, self.opt, st = LP.clip_and_adam_groups(
-            params, acc, cfg.rows_per_step, self.opt, lr_of=lr_of, group_of=grp_fn, wd_of=wd_of,
-            frozen_of=frozen_of, step_of=step_of, clip=cfg.clip,
-        )
+        try:
+            new, self.opt, st = LP.clip_and_adam_groups(
+                params, acc, cfg.rows_per_step, self.opt, lr_of=lr_of, group_of=grp_fn, wd_of=wd_of,
+                frozen_of=frozen_of, step_of=step_of, clip=cfg.clip,
+            )
+        except FloatingPointError:
+            if self.step > 0 and not (self.out / "ckpt" / f"step-{self.step:06d}" / "state.json").is_file():
+                self.save({"emergency": "nonfinite_grad", "failed_step": self.step + 1})
+            raise
         if cfg.tie_stream_gates:
             for k in list(new):
                 if k.startswith("loop.entry.") and k.endswith(".gs") and not frozen_of(k):
@@ -851,7 +864,9 @@ class LoopSFT:
         if saved.get("span_shares") is not None:
             saved["span_shares"] = tuple(float(x) for x in saved["span_shares"])
         saved = {**{k: v for k, v in asdict(SFTConfig()).items() if k not in saved}, **saved}  # fields added later
-        diff = {k: (saved.get(k), now.get(k)) for k in sorted(set(saved) | set(now)) if saved.get(k) != now.get(k)}
+        init_only = {"warmstart_loop", "warmstart_entry", "warmstart_entry_min_gs"}
+        diff = {k: (saved.get(k), now.get(k)) for k in sorted((set(saved) | set(now)) - init_only)
+                if saved.get(k) != now.get(k)}
         if diff:  # e.g. the control resumed without --control would silently train a hybrid
             raise ValueError(f"{d}: resume config differs from the checkpoint's (saved, now): {diff}")
         if st.get("rows_digest") != self.rows_digest:
@@ -910,6 +925,8 @@ def val_nll(model, rows, depths, scale=2.0, batch=2, *, zero_gates=False, batch_
                     if r.get("loss_mask") is not None:  # multi-turn: the supervised (assistant) tokens only
                         sel = np.asarray(r["loss_mask"][ls:], bool)
                         lp, pos = lp[sel], pos[sel]
+                    if lp.size == 0:
+                        continue
                     vals.append(float(-np.mean(lp)))
                     if by_pos is not None:
                         b = np.searchsorted(edges, pos, side="right") - 1
@@ -937,14 +954,22 @@ def val_nll_multi(model, rows, depths, scale=2.0, batch=2, *, batch_tokens=0,
     depths = list(dict.fromkeys(int(d) for d in depths))
     if (not model.stem) or model.control or float(model.loop_cd_omega) != 0.0:
         out = val_nll(model, rows, depths, scale, batch, batch_tokens=batch_tokens, pack_bfd=pack_bfd) if depths else {}
-        if include_control_t1:
-            out["control_t1"] = val_nll(model, rows, [1], scale, batch, batch_tokens=batch_tokens,
-                                        control_t1=True, pack_bfd=pack_bfd)[1]
-        if include_anchor_t2:
-            drm = bool(getattr(model.spec, "delta_rms_match", False))
-            out["anchor_t2"] = val_nll(model, rows, [2], scale, batch, batch_tokens=batch_tokens,
-                                       ablate=lambda lp: LP.anchor_only_loop(lp, delta_rms_match=drm),
-                                       pack_bfd=pack_bfd)[2]
+        prev_ctl, prev_omega = model.control, model.loop_cd_omega
+        try:
+            if include_control_t1:
+                model.loop_cd_omega = 0.0
+                out["control_t1"] = val_nll(model, rows, [1], scale, batch, batch_tokens=batch_tokens,
+                                            control_t1=True, pack_bfd=pack_bfd)[1]
+            if include_anchor_t2:
+                model.control = False
+                model.loop_cd_omega = 0.0
+                drm = bool(getattr(model.spec, "delta_rms_match", False))
+                out["anchor_t2"] = val_nll(model, rows, [2], scale, batch, batch_tokens=batch_tokens,
+                                           ablate=lambda lp: LP.anchor_only_loop(lp, delta_rms_match=drm),
+                                           pack_bfd=pack_bfd)[2]
+        finally:
+            model.control = prev_ctl
+            model.loop_cd_omega = prev_omega
         return out
     none = {L: {} for L in model.layers}
     keys = list(depths) + (["control_t1"] if include_control_t1 else []) + (["anchor_t2"] if include_anchor_t2 else [])

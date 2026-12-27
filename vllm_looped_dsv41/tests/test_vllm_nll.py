@@ -47,6 +47,10 @@ def test_positions_follow_loop_eval():
     assert V.positions(it) == [1, 3]
     with pytest.raises(ValueError):
         V.positions({"kind": "choice", "loss_start": 1, "input_ids": [1, 2], "id": "x"})
+    with pytest.raises(ValueError, match="zero scored positions"):
+        V.positions({"kind": "nll", "loss_start": 4, "input_ids": [1, 2, 3, 4], "id": "empty_nll"})
+    with pytest.raises(ValueError, match="zero scored positions"):
+        V.positions({"kind": "nll_mask", "loss_start": 1, "input_ids": [1, 2, 3], "loss_mask": [0, 0, 0], "id": "empty_mask"})
 
 
 def test_score_resume_pairing_and_guards(server, tmp_path):

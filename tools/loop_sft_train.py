@@ -80,7 +80,7 @@ def parse_args(argv=None):
     ap.add_argument("--router-warn-weight-entropy", type=float, default=0.20,
                     help="warn when recurrent pass within-token top-k combine-weight normalized entropy drops below this")
     ap.add_argument("--lr", type=float, default=1e-4, help="entry mixers A/B and gm (gs uses lr * --gate-lr-mult)")
-    ap.add_argument("--gate-lr-mult", type=float, default=15.0,
+    ap.add_argument("--gate-lr-mult", type=float, default=20.0,
                     help="entry gs gate trains at lr * this")
     ap.add_argument("--gm-lr-mult", type=float, default=1.0,
                     help="entry gm gate trains at lr * this (1.0 for delta_rms_match; 10-15 for sushi-compat mHC)")
@@ -246,6 +246,8 @@ def main(argv=None):
     sup = [r for r in rows if r.get("kind", "sup") == "sup"]
     ret = [r for r in rows if r.get("kind") == "ret"]
     val, sup = sup[:a.val_rows], sup[a.val_rows:]
+    for r in val + long_val:
+        S.check_row(r)
     sites = parse_targets(a.targets)
     targets_cfg = "" if sites == tuple(block.SITES) else ",".join(sites)
     model = S_model(a, spec, sites=sites)
@@ -281,7 +283,7 @@ def main(argv=None):
                       train_cd_omega=a.train_cd_omega,
                       train_cd_prob=a.train_cd_prob,
                       train_cd_ref=a.train_cd_ref)
-    tr = S.LoopSFT(model, sup, ret, cfg, out, log=log)
+    tr = S.LoopSFT(model, sup, ret, cfg, out, log=log, resuming=bool(a.resume))
     if tr.warmstart_info and not a.resume:
         log({"event": "warmstart", **tr.warmstart_info})
     if a.resume:
@@ -307,7 +309,7 @@ def main(argv=None):
         json.dumps(meta, indent=1, default=str))
     log({"event": "start", "step": tr.step, **meta["rows"], "trainable": meta["trainable"],
          "coda_adapted": meta["coda_adapted"]})
-    depths = list(range(1, a.max_train_passes + 1))
+    depths = [1] if a.control else list(range(1, a.max_train_passes + 1))
     if a.time_steps:
         times = []
         for _ in range(a.time_steps):
@@ -379,11 +381,11 @@ def val_record(model, rows, depths, scale, pass_tokens, control, step, event="va
     router_val = {}
     if want_abl:
         multi = S.val_nll_multi(model, rows, run_eff, scale, batch_tokens=pass_tokens,
-                                include_control_t1=True, include_anchor_t2=True, pack_bfd=pack_bfd,
+                                include_control_t1=True, include_anchor_t2=(2 in run), pack_bfd=pack_bfd,
                                 router_out=router_val)
         nll_by_T = {t: (cached_t1 if (t == 1 and cached_t1 is not None) else multi[t]) for t in run}
         t1_ctl = multi["control_t1"]
-        anc = {2: multi["anchor_t2"]}
+        anc = {2: multi["anchor_t2"]} if 2 in run else {}
     else:
         nll_raw = S.val_nll(model, rows, run_eff, scale, batch_tokens=pass_tokens, pack_bfd=pack_bfd) if run_eff else {}
         nll_by_T = {t: (cached_t1 if (t == 1 and cached_t1 is not None) else nll_raw[t]) for t in run}
@@ -397,10 +399,11 @@ def val_record(model, rows, depths, scale, pass_tokens, control, step, event="va
         rec["nll_t1_control"] = t1_ctl
         rec["nll_by_T_gates0"] = {t: t1_ctl for t in loop_ts}
         rec["loop_gain_by_T"] = {t: t1_ctl - rec["nll_by_T"][t] for t in loop_ts}
-        rec["nll_by_T_anchor"] = anc
-        rec["loop_state_gain_by_T"] = {2: anc[2] - rec["nll_by_T"][2]}
-        rec["state_gain_t2"] = anc[2] - rec["nll_by_T"][2]
-        rec["loop_vs_t1_control_t2"] = t1_ctl - rec["nll_by_T"][2]
+        if 2 in rec["nll_by_T"] and 2 in anc:
+            rec["nll_by_T_anchor"] = anc
+            rec["loop_state_gain_by_T"] = {2: anc[2] - rec["nll_by_T"][2]}
+            rec["state_gain_t2"] = anc[2] - rec["nll_by_T"][2]
+            rec["loop_vs_t1_control_t2"] = t1_ctl - rec["nll_by_T"][2]
         if "p1" in estats:
             rec["gs1_tanh_mean_abs"] = estats["p1"]["gs_tanh_mean_abs"]
             rec["gs1_tanh_p95"] = estats["p1"]["gs_tanh_p95"]
@@ -420,7 +423,7 @@ def val_record(model, rows, depths, scale, pass_tokens, control, step, event="va
         if val_rt is not None:
             rec["router_telemetry"] = val_rt
     if long_rows:
-        lt = [1] if init else [2]
+        lt = [1] if (init or control) else [2]
         by = {}
         rec["long_nll_by_T"] = S.val_nll(model, long_rows, lt, scale, batch_tokens=pass_tokens, pos_edges=long_edges,
                                          by_pos=by, pack_bfd=pack_bfd)

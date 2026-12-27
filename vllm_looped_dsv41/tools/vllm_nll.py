@@ -42,10 +42,14 @@ def positions(item):
     if ls < 1:
         raise ValueError(f"{item['id']}: loss_start {ls} < 1 (position 0 has no prediction)")
     if item["kind"] == "nll":
-        return list(range(ls, n))
-    if item["kind"] == "nll_mask":
-        return [j for j in range(ls, n) if item["loss_mask"][j]]
-    raise ValueError(f"{item['id']}: kind {item['kind']!r} is not scored here")
+        pos = list(range(ls, n))
+    elif item["kind"] == "nll_mask":
+        pos = [j for j in range(ls, n) if item["loss_mask"][j]]
+    else:
+        raise ValueError(f"{item['id']}: kind {item['kind']!r} is not scored here")
+    if not pos:
+        raise ValueError(f"{item.get('id')}: zero scored positions (loss_start={ls}, len={n})")
+    return pos
 
 
 def prompt_logprobs(server, model, ids, timeout=3600, retries=4):

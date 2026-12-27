@@ -420,3 +420,27 @@ def test_studio_cannot_change_activation_mode_on_resume(state, tmp_path):
     state.project = project(tmp_path / "existing-mode")
     with pytest.raises(ValueError, match="Activation mode is fixed"):
         state.action({"action": "train", "steps": 2, "activation_mode": "bf16"})
+
+
+def test_studio_prepare_rejects_existing_dir_without_polluting_it_and_compare_guards_leading_dash(
+    monkeypatch, state, tmp_path
+):
+    prev = project(tmp_path / "prev")
+    state.project = prev
+    existing = tmp_path / "already-exists"
+    existing.mkdir()
+    with pytest.raises(ValueError, match="New projects need a new directory"):
+        state.action(
+            {"action": "prepare", "project": str(existing), "model": "/m", "data": "/d"}
+        )
+    assert list(existing.iterdir()) == []
+    assert state.project == prev
+
+    calls = []
+    monkeypatch.setattr(
+        studio.subprocess,
+        "Popen",
+        lambda command, **kwargs: calls.append(command) or SimpleNamespace(pid=1234, poll=lambda: None),
+    )
+    state.action({"action": "chat", "prompt": "--max-tokens=999"})
+    assert "--prompt=--max-tokens=999" in calls[0]

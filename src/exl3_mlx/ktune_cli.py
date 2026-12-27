@@ -221,6 +221,24 @@ def main(argv=None):
                     + ("-upstream-data" if args.command == "finetune-upstream" else "-ktune-data")
                 )
             )
+            if dataset != output and dataset.exists():
+                raise FileExistsError(f"Choose a new output folder (dataset path exists): {dataset}")
+            if args.command in ("finetune", "finetune-upstream"):
+                SFTConfig(
+                    output_dir=str(output),
+                    max_steps=args.steps,
+                    max_length=args.max_length,
+                    learning_rate=args.learning_rate,
+                    **resources_from_args(args, default_memory_gib=32.0),
+                    rank=args.rank,
+                    adapter_layers=args.adapter_layers,
+                    activation_mode=args.activation_mode,
+                    chunk_size=args.chunk_size,
+                    lora_alpha=2.0 * args.rank,
+                    save_steps=1,
+                    comparison_examples=args.fit_examples,
+                    final_fit_examples=args.final_fit_examples,
+                )
             if args.command == "finetune-upstream":
                 from .upstream_data import import_upstream
 

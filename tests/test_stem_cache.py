@@ -178,13 +178,36 @@ def test_stem_cache_duplicates_eviction_oversized_and_bypass():
     assert mx.array_equal(h0[0], h1[0]).item() and mx.array_equal(p0[0], p1[0]).item()
     assert m_c.stem_cache_stats()["entries"] == 0
 
-    # Control mode bypasses stem cache completely
+    # Control mode caches anchor-only entries (s0_h elided), hits on repeat control forwards,
+    # and lazily upgrades s0_h on subsequent non-control forwards while remaining bit-exact.
     m_c.set_stem_cache_gb(1.0)
     m_ref.control = m_c.control = True
     m_ref.passes = m_c.passes = 1
     hc0, pc0 = m_ref.final_states(rows[:2], none, 2.0)
     hc1, pc1 = m_c.final_states(rows[:2], none, 2.0)
     for a, b, c, d in zip(hc0, hc1, pc0, pc1):
+        assert mx.array_equal(a, b).item() and mx.array_equal(c, d).item()
+    assert m_c.stem_cache_stats()["entries"] == 2
+    assert all(e["s0_h"] is None for e in m_c._stem_cache._od.values())
+    hc2, pc2 = m_c.final_states(rows[:2], none, 2.0)
+    for a, b, c, d in zip(hc0, hc2, pc0, pc2):
+        assert mx.array_equal(a, b).item() and mx.array_equal(c, d).item()
+    assert m_c.stem_cache_stats()["hits"] >= 2
+    m_ref.control = m_c.control = False
+    m_ref.passes = m_c.passes = 2
+    hu0, pu0 = m_ref.final_states(rows[:2], none, 2.0)
+    hu1, pu1 = m_c.final_states(rows[:2], none, 2.0)
+    for a, b, c, d in zip(hu0, hu1, pu0, pu1):
+        assert mx.array_equal(a, b).item() and mx.array_equal(c, d).item()
+    assert all(e["s0_h"] is not None for e in m_c._stem_cache._od.values())
+
+    # Non-stem (lora_mode="tied") bypasses stem cache completely
+    m_c.clear_stem_cache()
+    m_c.spec = LP.LoopSpec(m_c.spec.core_start, m_c.spec.core_end, passes=2, lora_mode="tied")
+    m_ref.spec = LP.LoopSpec(m_ref.spec.core_start, m_ref.spec.core_end, passes=2, lora_mode="tied")
+    ht0, pt0 = m_ref.final_states(rows[:2], none, 2.0)
+    ht1, pt1 = m_c.final_states(rows[:2], none, 2.0)
+    for a, b, c, d in zip(ht0, ht1, pt0, pt1):
         assert mx.array_equal(a, b).item() and mx.array_equal(c, d).item()
     assert m_c.stem_cache_stats()["entries"] == 0
 

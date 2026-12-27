@@ -29,6 +29,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -38,7 +39,8 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent / "bench"))
 from lcb_eval import reached_end, require_sandbox, run_untrusted, with_end_marker  # noqa: E402
 
-CODE_BLOCK_RE = re.compile(r"```(?:python)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_PERF_LOCK = threading.Lock()
+CODE_BLOCK_RE = re.compile(r"```(?:python3?|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 THINK_TAG_RE = re.compile(r"^\s*<think>(.*?)</think>\s*(.*)$", re.DOTALL)
 FLOAT_TOKEN_RE = re.compile(r"^[+-]?(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?$|^[+-]?\d+[eE][+-]?\d+$")
 LCB_IMPORTS = (
@@ -220,13 +222,19 @@ def verify_item(item: dict[str, Any], content: str) -> tuple[bool, dict[str, Any
             "import time\n" + LCB_IMPORTS + "\n" + code + "\n_t0=time.perf_counter()\n"
             + item["bench"] + "\nprint('T=', time.perf_counter()-_t0)\n"
         )
-        ok_n, out_n, _ = run_py_sandboxed(naive_bench, timeout_s=8.0)
-        ok_f, out_f, err_f = run_py_sandboxed(fast_bench, timeout_s=8.0)
+        with _PERF_LOCK:
+            ok_n, out_n, _ = run_py_sandboxed(naive_bench, timeout_s=8.0, to_the_end=True)
+            ok_f, out_f, err_f = run_py_sandboxed(fast_bench, timeout_s=8.0, to_the_end=True)
         if not ok_n or not ok_f or "T=" not in out_n or "T=" not in out_f:
             return False, {"reason": "bench_fail", "err": err_f}
-        tn = float(out_n.split("T=")[-1].strip().splitlines()[0])
-        tf = max(1e-6, float(out_f.split("T=")[-1].strip().splitlines()[0]))
-        speedup = tn / tf
+        try:
+            tn = float(out_n.split("T=")[-1].strip().splitlines()[0])
+            tf = float(out_f.split("T=")[-1].strip().splitlines()[0])
+        except (ValueError, IndexError):
+            return False, {"reason": "bench_parse_fail"}
+        if not (math.isfinite(tn) and math.isfinite(tf) and tn > 0.0 and tf >= 0.0):
+            return False, {"reason": "bench_parse_fail"}
+        speedup = tn / max(1e-6, tf)
         return speedup >= 2.0, {"speedup": round(speedup, 2)}
 
     return False, {"reason": f"unknown_verify_type:{vtype}"}
@@ -273,6 +281,8 @@ def call_teacher(
             req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers)
             with urllib.request.urlopen(req, timeout=timeout_s) as resp:
                 raw = json.loads(resp.read().decode("utf-8"))
+            if not (isinstance(raw, dict) and raw.get("choices")):
+                raise RuntimeError(f"HTTP 200 without choices: {json.dumps(raw)[:300]}")
             break
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")[:300]
@@ -280,10 +290,12 @@ def call_teacher(
             if is_direct and exc.code in (400, 422) and "reasoning_effort" in payload:
                 payload.pop("reasoning_effort", None)
                 continue
-            time.sleep(2 ** attempt)
+            if attempt + 1 < retries:
+                time.sleep(2 ** attempt)
         except Exception as exc:
             last_err = str(exc)[:300]
-            time.sleep(2 ** attempt)
+            if attempt + 1 < retries:
+                time.sleep(2 ** attempt)
     else:
         return {"id": item["id"], "bucket": item["bucket"], "error": last_err, "passed": False}
 
@@ -368,28 +380,25 @@ def main() -> None:
     api_key = resolve_api_key(a.api_key_file)
     out_path = Path(a.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    done_ids: set[str] = set()
+    done_records: dict[str, dict[str, Any]] = {}
     if out_path.exists():
         with out_path.open() as f:
             for line in f:
                 if line.strip():
                     r = json.loads(line)
                     if not r.get("error"):
-                        done_ids.add(r["id"])
+                        done_records[r["id"]] = r
 
     items = [json.loads(ln) for ln in Path(a.prompts).read_text().splitlines() if ln.strip()]
     if a.limit > 0:
         items = items[: a.limit]
-    pending = [x for x in items if x["id"] not in done_ids]
-    print(f"[gen] {len(items)} total, {len(done_ids)} already done, {len(pending)} pending (concurrency={a.concurrency})", flush=True)
+    pending = [x for x in items if x["id"] not in done_records]
+    print(f"[gen] {len(items)} total, {len(done_records)} already done, {len(pending)} pending (concurrency={a.concurrency})", flush=True)
 
     t_start = time.perf_counter()
-    n_pass = 0
     n_done = 0
-    total_toks = 0
-    total_cost = 0.0
 
-    with out_path.open("a") as out_f, concurrent.futures.ThreadPoolExecutor(max_workers=a.concurrency) as pool:
+    with out_path.open("a") as out_f, concurrent.futures.ThreadPoolExecutor(max_workers=max(1, a.concurrency)) as pool:
         futs = [
             pool.submit(
                 call_teacher,
@@ -409,11 +418,9 @@ def main() -> None:
             out_f.write(json.dumps(rec) + "\n")
             out_f.flush()
             n_done += 1
-            if rec.get("passed"):
-                n_pass += 1
+            if not rec.get("error"):
+                done_records[rec["id"]] = rec
             ct = int(rec.get("completion_tokens") or 0)
-            total_toks += ct
-            total_cost += float(rec.get("estimated_cost") or 0.0)
             print(
                 f"[{n_done}/{len(pending)}] {rec['id']} bucket={rec['bucket']} "
                 f"passed={rec.get('passed')} (tests={rec.get('passed_tests')}, mode_ok={rec.get('mode_ok')}) "
@@ -422,13 +429,20 @@ def main() -> None:
             )
 
     elapsed = time.perf_counter() - t_start
+    want_ids = {it["id"] for it in items}
+    all_done = [r for rid, r in done_records.items() if rid in want_ids]
+    tot_completed = len(all_done)
+    tot_passed = sum(bool(r.get("passed")) for r in all_done)
+    tot_toks = sum(int(r.get("completion_tokens") or 0) for r in all_done)
+    tot_cost = sum(float(r.get("estimated_cost") or 0.0) for r in all_done)
     summary = {
-        "completed": n_done,
-        "passed": n_pass,
-        "pass_rate": round(n_pass / max(1, n_done), 4),
-        "completion_tokens": total_toks,
-        "reported_cost_usd": round(total_cost, 5),
+        "completed": tot_completed,
+        "passed": tot_passed,
+        "pass_rate": round(tot_passed / max(1, tot_completed), 4),
+        "completion_tokens": tot_toks,
+        "reported_cost_usd": round(tot_cost, 5),
         "wall_s": round(elapsed, 2),
+        "session_completed": n_done,
     }
     out_path.with_suffix(".summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print("SUMMARY:", json.dumps(summary), flush=True)

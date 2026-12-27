@@ -99,6 +99,13 @@ class Encoder:
         )
         self._max_added_len = max((len(c) for c in by_content), default=0)
         self._added_first = frozenset(c[0] for c in by_content)
+        self._has_full_turn_specials = bool(
+            all(t in by_content for t in (BOS, EOS, SYSTEM, USER, ASSISTANT, THINK_START, THINK_END))
+            and getattr(self.tok, "pre_tokenizer", None) is not None
+            and getattr(self.tok, "model", None) is not None
+        )
+        self._added_tokens = tuple(by_content) if self._has_full_turn_specials else ()
+        self._lazy_turn_enc = None
         self._direct_prefix = self.ids(BOS + USER) if clean_flags else None
         self._direct_open = self.ids(ASSISTANT + THINK_END) if clean_flags else None
         self._think_open = self.ids(ASSISTANT + THINK_START) if clean_flags else None
@@ -114,6 +121,38 @@ class Encoder:
                 for probe in ("a", " a ", "\na\n")
             )
         )
+
+    def _has_added_token(self, text: str) -> bool:
+        return bool(text and self._added_tokens) and any(t in text for t in self._added_tokens)
+
+    def _turn_encoder(self):
+        if self._lazy_turn_enc is None:
+            from exl3_mlx.dsv41_turns import TurnEncoder
+            self._lazy_turn_enc = TurnEncoder(self)
+        return self._lazy_turn_enc
+
+    def _row_origin_aware(self, prompt, answer, *, reasoning=None, effort=None, system=None):
+        from exl3_mlx.dsv41_turns import Piece
+        te = self._turn_encoder()
+        thinking = reasoning is not None
+        r_ids = te.encode_text(str(reasoning), "assistant") if thinking else []
+        if thinking and effort is None:
+            effort = effort_for_think_tokens(len(r_ids))
+        elif effort is not None and isinstance(effort, str) and effort in EFFORT:
+            effort = EFFORT[effort]
+        pieces = [Piece(BOS, "template", "template", -1)]
+        if thinking or system:
+            pieces.append(Piece(SYSTEM, "template", "template", -1))
+            if thinking:
+                pieces.append(Piece(effort_line(EFFORT["high"] if effort is None else effort), "template", "template", -1))
+            if system:
+                pieces.append(Piece(str(system), "input", "system", -1))
+        pieces.append(Piece(USER, "template", "template", -1))
+        pieces.append(Piece(str(prompt), "input", "user", -1))
+        pieces.append(Piece(ASSISTANT + (THINK_START if thinking else THINK_END), "template", "template", -1))
+        p_ids = te.encode_pieces(pieces)[0]
+        a_ids = te.encode_text(str(answer), "assistant")
+        return self._assemble_row(p_ids, a_ids, r_ids, thinking=thinking, effort=effort)
 
     def ids(self, text):
         return self._fast.encode(text, add_special_tokens=False).ids
@@ -155,32 +194,58 @@ class Encoder:
     def row(self, prompt, answer, *, reasoning=None, effort=None, system=None):
         """(input_ids, loss_start, info): the full row with EOS; loss_start = first supervised position; info has
         think_end (index of the </think> id in input_ids, thinking rows) and think_tokens."""
+        s_prompt, s_answer = str(prompt), str(answer)
+        s_reasoning = str(reasoning) if reasoning is not None else ""
+        s_system = str(system) if system else ""
+        if self._added_tokens and (
+            self._has_added_token(s_prompt)
+            or self._has_added_token(s_answer)
+            or self._has_added_token(s_reasoning)
+            or self._has_added_token(s_system)
+        ):
+            return self._row_origin_aware(prompt, answer, reasoning=reasoning, effort=effort, system=system)
         thinking = reasoning is not None
-        r_ids = self.ids(str(reasoning)) if thinking else []
+        r_ids = self.ids(s_reasoning) if thinking else []
         if thinking and effort is None:
             effort = effort_for_think_tokens(len(r_ids))
         elif effort is not None and isinstance(effort, str) and effort in EFFORT:
             effort = EFFORT[effort]
-        s_prompt = str(prompt)
         if system is None and self._tail_safe_for_splice(s_prompt):
             eff_val = (EFFORT["high"] if effort is None else _resolve_effort_int(effort)) if thinking else None
             pref = self._effort_prefix.get(eff_val) if thinking else self._direct_prefix
             if pref is not None:
                 opener = self._think_open if thinking else self._direct_open
                 p_ids = pref + self.ids(s_prompt) + opener
-                return self._assemble_row(p_ids, self.ids(str(answer)), r_ids, thinking=thinking, effort=effort)
+                return self._assemble_row(p_ids, self.ids(s_answer), r_ids, thinking=thinking, effort=effort)
         p_ids = self.ids(prompt_text(prompt, thinking=thinking, effort=effort, system=system))
-        return self._assemble_row(p_ids, self.ids(str(answer)), r_ids, thinking=thinking, effort=effort)
+        return self._assemble_row(p_ids, self.ids(s_answer), r_ids, thinking=thinking, effort=effort)
 
     def rows_batch(self, records):
         """Multi-core batched `row()` over `[(prompt, answer, reasoning, effort, system), ...]`.
         100% bit-identical to serial `row()` while batching BPE across CPU cores."""
         if not records:
             return []
+        dirty = {}
+        clean_indices = []
+        clean_records = []
+        for idx, rec in enumerate(records):
+            prompt, answer, reasoning, effort, system = rec
+            if self._added_tokens and (
+                self._has_added_token(str(prompt))
+                or self._has_added_token(str(answer))
+                or (reasoning is not None and self._has_added_token(str(reasoning)))
+                or (system and self._has_added_token(str(system)))
+            ):
+                dirty[idx] = self._row_origin_aware(prompt, answer, reasoning=reasoning, effort=effort, system=system)
+            else:
+                clean_indices.append(idx)
+                clean_records.append(rec)
+        if not clean_records:
+            return [dirty[i] for i in range(len(records))]
         pass1_texts = []
         r_slots = []
         a_slots = []
-        for prompt, answer, reasoning, effort, system in records:
+        for prompt, answer, reasoning, effort, system in clean_records:
             if reasoning is not None:
                 r_slots.append(len(pass1_texts))
                 pass1_texts.append(str(reasoning))
@@ -193,7 +258,7 @@ class Encoder:
         pass2_texts = []
         p_plans = []
         efforts = []
-        for idx, (prompt, answer, reasoning, effort, system) in enumerate(records):
+        for idx, (prompt, answer, reasoning, effort, system) in enumerate(clean_records):
             thinking = reasoning is not None
             r_ids = enc1[r_slots[idx]] if thinking else []
             if thinking and effort is None:
@@ -216,12 +281,15 @@ class Encoder:
                 pass2_texts.append(prompt_text(prompt, thinking=thinking, effort=eff, system=system))
         enc2 = self.ids_batch(pass2_texts)
 
-        out = []
-        for idx, (_, _, reasoning, _, _) in enumerate(records):
+        out = [None] * len(records)
+        for k, orig_idx in enumerate(clean_indices):
+            _, _, reasoning, _, _ = clean_records[k]
             thinking = reasoning is not None
-            r_ids = enc1[r_slots[idx]] if thinking else []
-            a_ids = enc1[a_slots[idx]]
-            kind, pref, slot, opener = p_plans[idx]
+            r_ids = enc1[r_slots[k]] if thinking else []
+            a_ids = enc1[a_slots[k]]
+            kind, pref, slot, opener = p_plans[k]
             p_ids = (pref + enc2[slot] + opener) if kind == "splice" else enc2[slot]
-            out.append(self._assemble_row(p_ids, a_ids, r_ids, thinking=thinking, effort=efforts[idx]))
+            out[orig_idx] = self._assemble_row(p_ids, a_ids, r_ids, thinking=thinking, effort=efforts[k])
+        for orig_idx, val in dirty.items():
+            out[orig_idx] = val
         return out

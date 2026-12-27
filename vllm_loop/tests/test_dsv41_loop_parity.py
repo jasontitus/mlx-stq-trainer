@@ -834,11 +834,7 @@ def test_control_t1_env_and_coda_subset_and_delta_rms_match(monkeypatch, tmp_pat
 
 def test_adversarial_lora_addmm_guards_wider_qrkv_and_empty_tp_batch():
     from dsv41_loop.math_ops import LayerLoRA, lora_addmm
-    from dsv41_loop.plugin import (
-        ShardedLayerLoRA,
-        _install_attention_hooks,
-        _install_shared_expert_hooks,
-    )
+    from dsv41_loop.plugin import ShardedLayerLoRA, _install_attention_hooks
 
     # 1) lora_addmm rejects mismatched trailing or leading shapes instead of silent .view(base.shape)
     with pytest.raises(ValueError, match="lora_addmm shape mismatch"):
@@ -937,5 +933,66 @@ def test_adversarial_lora_addmm_guards_wider_qrkv_and_empty_tp_batch():
     )
     empty_o = attn._o_proj(torch.empty((0, 2, 8), dtype=torch.bfloat16), torch.empty((0,), dtype=torch.long))
     assert empty_o.shape == (0, 16)
+
+
+def test_legacy_vllm_loop_rejects_horizon_cond_and_clamps_control_depth(tmp_path: Path):
+    """Legacy vllm_loop must fail closed on horizon_cond exports and clamp control=True runs to depth=1."""
+    from safetensors.torch import save_file as save_safetensors
+
+    D, hc, r = 8, 2, 2
+    save_safetensors(
+        {
+            "entry.p1.gs": torch.zeros(hc, D),
+            "entry.p1.gm": torch.zeros(hc, D),
+            "entry.p1.a": torch.zeros(2 * D, r),
+            "entry.p1.b": torch.zeros(r, D),
+            "entry.horizon.p1_r0.gs": torch.ones(hc, 1),
+            "entry.horizon.p1_r0.gm": torch.ones(hc, 1),
+        },
+        str(tmp_path / "entry.safetensors"),
+    )
+    (tmp_path / "loop.json").write_text(
+        json.dumps(
+            {
+                "core": [24, 36],
+                "passes": 2,
+                "hidden": D,
+                "hc_mult": hc,
+                "entry_rank": r,
+                "lora_rank": 2,
+                "lora_scale": 2.0,
+                "horizon_cond": True,
+                "adapters": {},
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="vllm_loop_next"):
+        load_loop_bundle(tmp_path)
+
+    # Control bundle with cfg.depth=3 and cd_omega=0.5 must clamp active_depth to 1 (single pass, no LoopCD)
+    m = _MockModel(8, 32)
+    b = _make_mock_bundle(zero=False)
+    b.control = True
+    cfg = LoopRuntimeConfig("mock", depth=3, zero=False, cd_omega=0.5, cd_ref="prev", anchor_only=False)
+    run_looped_layers(
+        m,
+        hidden_states=torch.randn(2, 4, 32),
+        positions=torch.arange(2),
+        input_ids=None,
+        pre_mix=torch.full((2, 4), 0.25),
+        post_mix=None,
+        res_mix=None,
+        residual=None,
+        aux_hidden_by_layer={},
+        engram_hashes=None,
+        engram_mask=None,
+        cfg=cfg,
+        bundle=b,
+        device_entries=b.entries,
+        boundary_all_reduce_fn=lambda t: t,
+        mhc_post_fn=_mock_mhc_post,
+    )
+    for lid in range(2, 6):
+        assert m.layers[lid].attn.calls == [(f"L{lid}.swa.p0", True)]
 
 

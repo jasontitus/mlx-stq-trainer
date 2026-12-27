@@ -14,11 +14,16 @@ if _SRC_DIR not in sys.path:
 
 mx = pytest.importorskip("mlx.core", exc_type=ImportError)
 
-from exl3_mlx import block  # noqa: E402
+from exl3_mlx import block, cpu_fastpath  # noqa: E402
 from exl3_mlx import loop as LP  # noqa: E402
 from exl3_mlx import qmm_moe as QM  # noqa: E402
 from exl3_mlx.gate import DeepSeekGate  # noqa: E402
 from exl3_mlx.hc import HyperConnection  # noqa: E402
+
+try:
+    cpu_fastpath._import_layerstream_cpu()
+except ImportError:
+    pytest.skip("requires Apple Silicon layerstream.cpu_accel package", allow_module_level=True)
 
 
 @pytest.fixture(autouse=True)

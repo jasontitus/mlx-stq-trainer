@@ -23,6 +23,7 @@ def tensors(rate=3):
     }
 
 
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal trellis kernel")
 def test_cross_shard_loading_and_legacy_signs(tmp_path):
     data = tensors(2.5)
     del data["layer.suh"]
@@ -66,6 +67,7 @@ def test_duplicate_tensor_and_load_budget(tmp_path):
         Checkpoint(tmp_path)
 
 
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal trellis kernel")
 def test_train_artifacts_contain_only_adapter_and_reload(tmp_path):
     path = tmp_path / "base.safetensors"
     save_file(tensors(), path)
@@ -121,3 +123,15 @@ def test_server_ignoring_range_is_not_read(monkeypatch):
     monkeypatch.setattr(remote.urllib.request, "urlopen", lambda *a, **k: Response())
     with pytest.raises(RuntimeError, match="byte range"):
         remote._range("https://example.com/file", 0, 8)
+
+
+def test_fetch_linear_rejects_traversal_and_bool_budget(tmp_path):
+    rev = "a" * 40
+    for bad_repo in ("../secret", "owner/repo/extra", "owner/repo?x=1"):
+        with pytest.raises(ValueError, match="repo"):
+            fetch_linear(bad_repo, rev, "layer.safetensors", "layer", tmp_path / "o1")
+    for bad_shard in ("../etc/passwd", "/abs.safetensors", "a.safetensors?raw=1", "a.safetensors#frag"):
+        with pytest.raises(ValueError, match="shard"):
+            fetch_linear("test/repo", rev, bad_shard, "layer", tmp_path / "o2")
+    with pytest.raises(ValueError, match="max_bytes"):
+        fetch_linear("test/repo", rev, "layer.safetensors", "layer", tmp_path / "o3", max_bytes=True)

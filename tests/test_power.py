@@ -41,6 +41,8 @@ def test_midrun():
     assert P.midrun(P.parse(ON_BATT, "")) and P.midrun(P.parse(VEJAS_BATT, GOOD_70W))  # battery / 7% < 15%
     assert P.midrun(P.parse(VEJAS_BATT.replace("7%", "60%"), GOOD_70W)) is None
     assert P.midrun(P.parse(STUDIO, "")) is None
+    assert P.preflight(P.parse("", "")) == "no AC power"
+    assert P.midrun(P.parse("", "")) == "no AC power"
 
 
 def test_r0_train_power_stop_midrun(tmp_path, monkeypatch):

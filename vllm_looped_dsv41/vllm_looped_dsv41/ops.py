@@ -10,6 +10,7 @@ Every matmul here runs in true fp32: TF32 is turned off around it, because a TF3
 from __future__ import annotations
 
 import contextlib
+import math
 
 import torch
 
@@ -32,24 +33,26 @@ def _rms(x: torch.Tensor) -> torch.Tensor:
     return torch.sqrt(torch.mean(x * x, dim=-1, keepdim=True) + ENTRY_EPS)
 
 
-def entry_apply(anchor, s, gs, gm, a, b):
+def entry_apply(anchor, s, gs, gm, a, b, *, delta_rms_match: bool = False):
     """anchor, s [S, hc, D] -> [S, hc, D] in anchor's dtype. gs, gm [hc, D]; a [2D, r]; b [r, D] (all fp32)."""
     af, sf = anchor.float(), s.float()
     ns, na = sf / _rms(sf), af / _rms(af)
     s_hat = ns * (_rms(af) / _rms(ns))
     with true_fp32():
         delta = (torch.cat([ns, na], dim=-1) @ a) @ b
-    out = af + torch.tanh(gs) * (s_hat - af) + gm * delta
+    gm_term = torch.tanh(gm) * rms_match(delta, af) if delta_rms_match else gm * delta
+    out = af + torch.tanh(gs) * (s_hat - af) + gm_term
     return out.to(anchor.dtype)
 
 
-def entry_forward(anchor, s, e, *, zero: bool, chunk: int = ENTRY_TOKEN_CHUNK):
+def entry_forward(anchor, s, e, *, zero: bool, chunk: int = ENTRY_TOKEN_CHUNK, delta_rms_match: bool = False):
     """Token-chunked entry. zero=True (gs == gm == 0) returns the anchor itself, exactly as the trainer does."""
     if zero:
         return anchor
     if anchor.shape[0] <= chunk:
-        return entry_apply(anchor, s, e["gs"], e["gm"], e["a"], e["b"])
-    return torch.cat([entry_apply(anchor[c0:c0 + chunk], s[c0:c0 + chunk], e["gs"], e["gm"], e["a"], e["b"])
+        return entry_apply(anchor, s, e["gs"], e["gm"], e["a"], e["b"], delta_rms_match=delta_rms_match)
+    return torch.cat([entry_apply(anchor[c0:c0 + chunk], s[c0:c0 + chunk], e["gs"], e["gm"], e["a"], e["b"],
+                                  delta_rms_match=delta_rms_match)
                       for c0 in range(0, anchor.shape[0], chunk)], dim=0)
 
 
@@ -66,7 +69,10 @@ def loop_cd_pass(omega: float, ref: str, passes: int):
     """The pass (from 0) LoopCD extrapolates from: 0 ("first") or passes - 2 ("prev"); None when off."""
     if ref not in ("first", "prev"):
         raise ValueError(f"loop_cd_ref {ref!r}: first | prev")
-    if float(omega) == 0.0 or int(passes) < 2:
+    w = float(omega)
+    if not math.isfinite(w) or w < 0.0:
+        raise ValueError(f"loop_cd_omega must be finite and >= 0, got {omega!r}")
+    if w == 0.0 or int(passes) < 2:
         return None
     return 0 if ref == "first" else int(passes) - 2
 

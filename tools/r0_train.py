@@ -753,14 +753,31 @@ def ipo_delivery(model, groups, val_groups, lora, scale, ref, val_ref, guard, va
             "thresholds": OB.DELIVERY_THRESHOLDS, "rows": tr_rows, "val_rows": va["rows"]}
 
 
-def save_ckpt(out, step, lora, opt, state, args, base_identity):
-    d = out / "ckpt" / f"step-{step:06d}"
-    d.mkdir(parents=True, exist_ok=False)
-    T.export_adapter(lora, d / "adapter", rank=args.rank, alpha=args.alpha, base_identity=base_identity,
-                     training={"step": step, "objective": args.objective, "run": str(out)})
-    opt_t = {f"m.{k}": v for k, v in opt["m"].items()} | {f"v.{k}": v for k, v in opt["v"].items()}
-    osha = T.save_tensors(opt_t, d / "optimizer.safetensors")
-    (d / "state.json").write_text(json.dumps(dict(state, adam_t=opt["t"], optimizer_sha256=osha), indent=1))
+def save_ckpt(out, step, lora, opt, state, args, base_identity, *, extra_fn=None):
+    import shutil
+
+    ckpt_root = out / "ckpt"
+    ckpt_root.mkdir(parents=True, exist_ok=True)
+    d = ckpt_root / f"step-{step:06d}"
+    tmp = ckpt_root / f".step-{step:06d}.tmp.{os.getpid()}"
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True, exist_ok=False)
+    try:
+        T.export_adapter(lora, tmp / "adapter", rank=args.rank, alpha=args.alpha, base_identity=base_identity,
+                         training={"step": step, "objective": args.objective, "run": str(out)})
+        opt_t = {f"m.{k}": v for k, v in opt["m"].items()} | {f"v.{k}": v for k, v in opt["v"].items()}
+        osha = T.save_tensors(opt_t, tmp / "optimizer.safetensors")
+        (tmp / "state.json").write_text(json.dumps(dict(state, adam_t=opt["t"], optimizer_sha256=osha), indent=1))
+        if extra_fn is not None:
+            extra_fn(tmp)
+        if d.exists():
+            shutil.rmtree(d)
+        tmp.rename(d)
+    except Exception:
+        if tmp.exists():
+            shutil.rmtree(tmp, ignore_errors=True)
+        raise
     return d
 
 

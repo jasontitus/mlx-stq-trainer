@@ -56,6 +56,10 @@ def main():
     from tokenizers import Tokenizer
     p = Path(a.tokenizer)
     tok = Tokenizer.from_file(str(p / "tokenizer.json" if p.is_dir() else p))
+    if callable(getattr(tok, "no_truncation", None)):
+        tok.no_truncation()
+    if callable(getattr(tok, "no_padding", None)):
+        tok.no_padding()
     fast_tok = tok.compile() if callable(getattr(tok, "compile", None)) else tok
     ntok = lambda s: len(fast_tok.encode(str(s), add_special_tokens=False).ids)  # noqa: E731
     out = Path(a.out)

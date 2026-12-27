@@ -310,25 +310,26 @@ class TurnEncoder:
             p = Path(tok)
             self.path = p / "tokenizer.json" if p.is_dir() else p
             self.tok = Tokenizer.from_file(str(self.path))
-            if callable(getattr(self.tok, "no_truncation", None)):
-                self.tok.no_truncation()
-            elif getattr(self.tok, "truncation", None) is not None:
-                try:
-                    self.tok.truncation = None
-                except AttributeError:
-                    pass
-            if callable(getattr(self.tok, "no_padding", None)):
-                self.tok.no_padding()
-            elif getattr(self.tok, "padding", None) is not None:
-                try:
-                    self.tok.padding = None
-                except AttributeError:
-                    pass
             self._fast = None
         else:
             self.tok, self.path = tok, None
             self._fast = None
-        if self._fast is None:
+        had_tp = getattr(self.tok, "truncation", None) is not None or getattr(self.tok, "padding", None) is not None
+        if callable(getattr(self.tok, "no_truncation", None)):
+            self.tok.no_truncation()
+        elif getattr(self.tok, "truncation", None) is not None:
+            try:
+                self.tok.truncation = None
+            except AttributeError:
+                pass
+        if callable(getattr(self.tok, "no_padding", None)):
+            self.tok.no_padding()
+        elif getattr(self.tok, "padding", None) is not None:
+            try:
+                self.tok.padding = None
+            except AttributeError:
+                pass
+        if self._fast is None or had_tp:
             self._fast = self.tok.compile() if callable(getattr(self.tok, "compile", None)) else self.tok
         self._id_lookup = self._fast if hasattr(self._fast, "id_to_token") else self.tok
         added = self.tok.get_added_tokens_decoder()
@@ -493,45 +494,61 @@ def conversation_row(tenc, messages, tools=None, *, thinking=None, effort=None, 
     asst = [i for i, m in enumerate(msgs) if m["role"] == "assistant"]
     if not asst:
         raise Reject("no_assistant")
-    if thinking is None:
-        thinking = thinking_of(msgs, effort)
+    any_thinking = thinking_of(msgs, effort) if thinking is None else bool(thinking)
     for i in asst:
-        if thinking and msgs[i]["reasoning"] and (THINK_END in msgs[i]["reasoning"] or
-                                                 THINK_START in msgs[i]["reasoning"]):
+        if any_thinking and msgs[i]["reasoning"] and (THINK_END in msgs[i]["reasoning"] or
+                                                      THINK_START in msgs[i]["reasoning"]):
             raise Reject("think_tag_in_reasoning", f"message {i}")
         if any(not c["ok"] for c in msgs[i]["calls"]):
             raise Reject("bad_tool_arguments", f"message {i}")
     r_tok = {}
 
-    def eff_for(upto):
-        if not thinking:
-            return None
+    def kept_asst(upto):
+        if tools:
+            return [i for i in asst if i <= upto]
+        last_u = -1
+        for i in range(upto + 1):
+            if msgs[i]["role"] in ("user", "tool") or (msgs[i]["role"] == "system" and i > 0):
+                last_u = i
+        return [i for i in asst if last_u < i <= upto]
+
+    def mode_and_eff(upto):
+        kept = kept_asst(upto)
+        th = (effort is not None or any(bool(msgs[i]["reasoning"]) for i in kept)) if thinking is None else bool(thinking)
+        if not th:
+            return False, None
         if effort is not None:
-            return budget_of(effort)
+            return True, budget_of(effort)
         n = 0
-        for i in asst:
-            if i <= upto and msgs[i]["reasoning"]:
+        for i in kept:
+            if msgs[i]["reasoning"]:
                 if i not in r_tok:
                     r_tok[i] = len(tenc.encode_text(msgs[i]["reasoning"], "assistant"))
                 n = max(n, r_tok[i])
-        return effort_for_think_tokens(n)
+        return True, effort_for_think_tokens(n)
 
     def build(k):
-        e = eff_for(k)
-        ids, labels, turns = tenc.encode_pieces(render_pieces(msgs[:k + 1], tools, thinking=thinking, effort=e))
-        return e, ids, labels, turns
+        th, e = mode_and_eff(k)
+        ids, labels, turns = tenc.encode_pieces(render_pieces(msgs[:k + 1], tools, thinking=th, effort=e))
+        return th, e, ids, labels, turns
 
     full = build(asst[-1])
     cands = [asst[-1]]
-    if max_tokens is not None and len(full[1]) - 1 > max_tokens:
-        # each turn's <eos> in the full render bounds its prefix from below: a re-render only adds (a kept think block)
+    if max_tokens is not None and len(full[2]) - 1 > max_tokens:
+        # An earlier prefix can drop the Reasoning Effort header (if th flips True -> False) or shrink effort digits.
         eos = {}
-        for j, t in enumerate(full[3]):
+        for j, t in enumerate(full[4]):
             if t >= 0:
                 eos[t] = j
-        cands = [k for k in reversed(asst[:-1]) if eos[k] <= max_tokens]
+        full_hdr = len(tenc.encode_pieces(render_pieces([], tools, thinking=full[0], effort=full[1]))[0]) if full[0] else 0
+        base_hdr = len(tenc.encode_pieces(render_pieces([], tools, thinking=False))[0]) if full[0] else 0
+        hdr_slack = max(0, full_hdr - base_hdr)
+        cands = [
+            k for k in reversed(asst[:-1])
+            if eos[k] - (hdr_slack if not mode_and_eff(k)[0] else 2) <= max_tokens
+        ]
     for k in cands:
-        e, ids, labels, turns = full if k == asst[-1] else build(k)
+        th, e, ids, labels, turns = full if k == asst[-1] else build(k)
         if max_tokens is not None and len(ids) - 1 > max_tokens:
             continue
         mask = [1 if lab in SUPERVISED else 0 for lab in labels]
@@ -539,9 +556,9 @@ def conversation_row(tenc, messages, tools=None, *, thinking=None, effort=None, 
             continue
         spans = think_spans_of(ids, labels, tenc.think_end)
         return {"input_ids": ids, "loss_start": mask.index(1), "loss_mask": mask, "segments": runs_of(labels),
-                "think_spans": spans, "mode": "think" if thinking else "direct", "effort": e,
+                "think_spans": spans, "mode": "think" if th else "direct", "effort": e,
                 "think_tokens": max((b - a for a, b in spans), default=0), "think_end": None,
                 "turns_total": len(asst), "turns_kept": sum(1 for i in asst if i <= k),
                 "turns_supervised": len({t for t, mk in zip(turns, mask) if mk}), "sup_tokens": sum(mask),
-                "truncated": k != asst[-1], "tokens_full": len(full[1])}
+                "truncated": k != asst[-1], "tokens_full": len(full[2])}
     raise Reject("too_long" if max_tokens is not None else "no_supervised_turn")

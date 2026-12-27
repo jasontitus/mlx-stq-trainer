@@ -854,13 +854,15 @@ class Layer:
                 else:
                     ms = W.expert(k)
                 if hbudget > 0:
-                    m_fp16 = [m.m if m.m.dtype == mx.float16 else m.m.astype(mx.float16) for m in ms]
-                    mx.eval(*m_fp16)
-                    hmats_new = [(np.array(mf), np.array(m.suh), np.array(m.svh)) for mf, m in zip(m_fp16, ms)]
-                    nb = sum(a.nbytes + b.nbytes + c.nbytes for a, b, c in hmats_new)
-                    if _HOST_ECACHE_BYTES[0] + nb <= hbudget:
-                        _HOST_ECACHE[hkey] = hmats_new
-                        _HOST_ECACHE_BYTES[0] += nb
+                    est_nb = sum(int(m.m.size) * 2 + int(m.suh.nbytes) + int(m.svh.nbytes) for m in ms)
+                    if _HOST_ECACHE_BYTES[0] + est_nb <= hbudget:
+                        m_fp16 = [m.m if m.m.dtype == mx.float16 else m.m.astype(mx.float16) for m in ms]
+                        mx.eval(*m_fp16)
+                        hmats_new = [(np.array(mf), np.array(m.suh), np.array(m.svh)) for mf, m in zip(m_fp16, ms)]
+                        nb = sum(a.nbytes + b.nbytes + c.nbytes for a, b, c in hmats_new)
+                        if _HOST_ECACHE_BYTES[0] + nb <= hbudget:
+                            _HOST_ECACHE[hkey] = hmats_new
+                            _HOST_ECACHE_BYTES[0] += nb
                 if budget > 0:
                     _cache_put(key, ms, budget)
                 yield k, ms
@@ -913,9 +915,15 @@ def _cache_put(key, ms, budget):
     nb = sum(int(m.m.nbytes) + int(m.suh.nbytes) + int(m.svh.nbytes) for m in ms)
     if nb > budget:
         return False
+    prev = _ECACHE.pop(key, None)
+    if prev is not None:
+        _ECACHE_BYTES[0] -= sum(int(m.m.nbytes) + int(m.suh.nbytes) + int(m.svh.nbytes) for m in prev)
     while _ECACHE_BYTES[0] + nb > budget:
         victim = next((kk for kk in _ECACHE if kk[0] != key[0]), None)
         if victim is None:
+            if prev is not None and _ECACHE_BYTES[0] + sum(int(m.m.nbytes) + int(m.suh.nbytes) + int(m.svh.nbytes) for m in prev) <= budget:
+                _ECACHE[key] = prev
+                _ECACHE_BYTES[0] += sum(int(m.m.nbytes) + int(m.suh.nbytes) + int(m.svh.nbytes) for m in prev)
             return False
         old = _ECACHE.pop(victim)
         _ECACHE_BYTES[0] -= sum(int(m.m.nbytes) + int(m.suh.nbytes) + int(m.svh.nbytes) for m in old)

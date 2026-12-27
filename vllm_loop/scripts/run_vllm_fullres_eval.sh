@@ -57,10 +57,23 @@ fi
 VRAM_MIB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -1 | tr -d ' ')
 RAM_GB=$(awk '/MemTotal:/ {print int($2/1048576)}' /proc/meminfo 2>/dev/null || free -g | awk '/Mem:/ {print $2}')
 CG_BYTES=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)
-if [ "$CG_BYTES" != "max" ] && [ -n "$CG_BYTES" ]; then CG_GB=$(( CG_BYTES / 1073741824 )); else CG_GB=$RAM_GB; fi
+if [[ "${CG_BYTES:-max}" =~ ^[0-9]+$ ]]; then
+  CG_GB=$(( CG_BYTES / 1073741824 ))
+  [ "${CG_GB:-0}" -gt "${RAM_GB:-0}" ] && CG_GB=$RAM_GB
+else
+  CG_GB=$RAM_GB
+fi
 
 [ "$NGPU" -ge 4 ] || { log "FATAL: need >= 4 total GPUs (local or Ray cluster), got $NGPU"; exit 2; }
-[ "$VRAM_MIB" -ge 90000 ] || { log "FATAL: need >= 90 GiB VRAM/unified memory per GPU, got ${VRAM_MIB} MiB"; exit 2; }
+if [ "$NGPU" != "4" ] && [ "$NGPU" != "8" ] && [ "${FORCE_TP:-0}" != "1" ]; then
+  log "FATAL: DeepSeek-V4.1-Flash-1017 wo_a_groups=8 requires TP in {4, 8}, got $NGPU"
+  exit 2
+fi
+if [[ "${VRAM_MIB:-}" =~ ^[0-9]+$ ]]; then
+  MIN_VRAM_MIB=90000
+  [ "$NGPU" -ge 8 ] && MIN_VRAM_MIB=75000
+  [ "$VRAM_MIB" -ge "$MIN_VRAM_MIB" ] || { log "FATAL: need >= $((MIN_VRAM_MIB / 1024)) GiB VRAM per GPU at TP=$NGPU, got ${VRAM_MIB} MiB"; exit 2; }
+fi
 
 # Unified-memory DGX Spark check (<200 GiB node RAM):
 # DeepSeek-V4.1 has two Engram layers (1 & 14) totaling 47.2 GiB/rank if cpu_offload=true.
@@ -317,22 +330,29 @@ CK_LABEL=$(basename "$CK")
 ALL_IDS="$W/bundle/lcb_all33.txt"
 [ -f "$ALL_IDS" ] || ALL_IDS="$W/bundle/all35.txt"
 
+ANY_INCOMPLETE=0
 run_arm() {
   local arm_tag=$1 depth=$2 omega=$3 ref=$4 ckdir=$5 min_left=$6
   local left_m=$(( CAP_MIN - ($(date +%s) - T_START) / 60 ))
   [ "$left_m" -ge "$min_left" ] || { log "Skipping $arm_tag (${left_m}m < ${min_left}m)"; return 0; }
   start_server "$arm_tag" "$depth" 0 "$omega" "$ref" "$ckdir"
   run_live_math_probe "$R/${arm_tag}_probe.json"
-  local had=0 t0
+  local had=0 t0 grc=0
   [ ! -f "$R/$arm_tag/results.jsonl" ] || had=$(wc -l < "$R/$arm_tag/results.jsonl")
   t0=$(date +%s)
   python "$W/bundle/lcb_eval.py" --server http://127.0.0.1:8000 --problems "$PROBLEMS" \
     --ids "$ALL_IDS" --arm "$arm_tag" --effort high --max-tokens 32768 --concurrency "$CONCURRENCY" --retries 2 \
     --out "$R/$arm_tag" &
   GRADE_PID=$!  # in the background: the shell delays its traps until a foreground command ends
-  wait "$GRADE_PID"
+  wait "$GRADE_PID" || grc=$?
   GRADE_PID=
   slice_subsets "$R/$arm_tag" "$arm_tag" "$(( $(date +%s) - t0 ))" "$had"
+  if [ "$grc" = 3 ]; then
+    log "WARN: $arm_tag had incomplete items (rc=3); continuing remaining arms"
+    ANY_INCOMPLETE=1
+  elif [ "$grc" != 0 ]; then
+    return "$grc"
+  fi
 }
 
 run_arm "${CK_LABEL}_loop2"    2 0.0 prev "$CK" 20
@@ -346,3 +366,4 @@ if [ -f "$W/ckpt_r5a/loop.json" ]; then
   run_arm "r5a_loop3_cd" 3 0.3 prev "$W/ckpt_r5a" 24
 fi
 stop_server
+[ "${ANY_INCOMPLETE:-0}" = 0 ] || exit 3

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import sys
 import time
 
 
@@ -32,9 +33,11 @@ def record() -> dict:
 
 def preflight(rec=None, *, min_watts=60, min_pct=20):
     """None when it is safe to start, else the refusal reason."""
-    r = rec or record()
+    if rec is None and sys.platform != "darwin":
+        return None
+    r = rec if rec is not None else record()
     if not r["has_battery"]:
-        return None if r["on_ac"] or r["battery_pct"] is None else "no AC power"
+        return None if r["on_ac"] else "no AC power"
     if not r["on_ac"]:
         return f"on battery ({r['battery_pct']}%)"
     if r["adapter_watts"] is not None and r["adapter_watts"] < min_watts:
@@ -47,9 +50,11 @@ def preflight(rec=None, *, min_watts=60, min_pct=20):
 
 def midrun(rec=None, *, stop_pct=15):
     """None while it is fine to continue, else the reason to stop at the next checkpoint."""
-    r = rec or record()
-    if not r["has_battery"]:
+    if rec is None and sys.platform != "darwin":
         return None
+    r = rec if rec is not None else record()
+    if not r["has_battery"]:
+        return None if r["on_ac"] else "no AC power"
     if not r["on_ac"]:
         return f"dropped to battery ({r['battery_pct']}%)"
     if r["battery_pct"] is not None and r["battery_pct"] < stop_pct:

@@ -69,9 +69,11 @@ def install_loop(model, export_dir, depth=None, cd_omega=0.0, cd_ref="prev", mat
     cfg = model.config
     c0, c1 = (int(x) for x in meta["core"])
     passes = int(meta["passes"])
-    depth = int(depth) if depth else passes
+    depth = passes if depth is None else int(depth)
     if not 1 <= depth <= 4:
         raise ValueError(f"depth {depth}: 1..4")
+    cd_omega = float(cd_omega)
+    delta_rms_match = bool(meta.get("delta_rms_match", False))
     if model.start_layer != 0 or model.end_layer != cfg.num_hidden_layers:
         raise RuntimeError("pipeline parallelism is not supported by the loop")
     if list(meta["coda"]) != list(range(c1, model.end_layer)):
@@ -145,7 +147,7 @@ def install_loop(model, export_dir, depth=None, cd_omega=0.0, cd_ref="prev", mat
             outs[q - 1] = s_prev
             e = entry[min(q, passes - 1)]
             ed = {k: _on(e[k], s_a) for k in ("gs", "gm", "a", "b")}  # loaded on CPU; moved once per device
-            s_in = entry_forward(s_a, s_prev, ed, zero=e["zero"])
+            s_in = entry_forward(s_a, s_prev, ed, zero=e["zero"], delta_rms_match=delta_rms_match)
             saved = {L: self.layers[L].attn._modules["swa_cache_layer"] for L in range(c0, c1)}
             state.pass_idx = q
             try:
@@ -164,6 +166,7 @@ def install_loop(model, export_dir, depth=None, cd_omega=0.0, cd_ref="prev", mat
     model._run_layers = types.MethodType(run_looped, model)
     model._loop_info = {"export": str(export_dir), "core": [c0, c1], "depth": depth, "cd_omega": cd_omega,
                         "cd_ref": cd_ref, "materialize0": materialize0, "passes": passes,
+                        "delta_rms_match": delta_rms_match,
                         "entry_zero": {q: entry[q]["zero"] for q in entry}}
     log.warning("looped DSV4.1: %s", model._loop_info)
     return model

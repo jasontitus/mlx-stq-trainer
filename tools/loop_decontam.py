@@ -25,7 +25,7 @@ from pathlib import Path
 
 N = 13
 _WORD_RE = re.compile(r"[a-z0-9_]+")
-_REPO_LINK_RE = re.compile(r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)")
+_REPO_LINK_RE = re.compile(r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)", re.IGNORECASE)
 
 
 def words(text):
@@ -48,8 +48,15 @@ def load_table(path):
 
 
 def repo_key(r):
-    r = str(r or "").strip().lower().removeprefix("https://github.com/").removesuffix(".git").strip("/")
-    return r
+    r = str(r or "").strip().lower()
+    for pfx in ("https://github.com/", "http://github.com/", "github.com/"):
+        if r.startswith(pfx):
+            r = r[len(pfx):]
+            break
+    r = r.strip("/.,;:!?)>]}'\"")
+    if r.endswith(".git"):
+        r = r[:-4]
+    return r.strip("/.,;:!?)>]}'\"")
 
 
 def bench_items(a):
@@ -95,7 +102,8 @@ class Index:
             for s in sh:
                 self.by[s].append(i)
         self.repos = {repo_key(it["repo"]): it["bench"] for it in items if it.get("repo")}
-        self.repo_names = {k.split("/")[-1] for k in self.repos}
+        self.repo_name_bench = {k.split("/")[-1]: b for k, b in self.repos.items() if k}
+        self.repo_names = set(self.repo_name_bench)
 
     def _bench_shingles_intern(self, text, n=N):
         w = words(text)
@@ -132,14 +140,16 @@ class Index:
     def hits(self, text, repo, threshold):
         out = []
         rk = repo_key(repo)
-        if rk and (rk in self.repos or rk.split("/")[-1] in self.repo_names and "/" not in rk):
-            out.append({"rule": "repo", "repo": rk, "bench": self.repos.get(rk)})
+        rname = rk.split("/")[-1] if rk else ""
+        if rk and (rk in self.repos or rname in self.repo_name_bench):
+            out.append({"rule": "repo", "repo": rk, "bench": self.repos.get(rk) or self.repo_name_bench.get(rname)})
         s_text = str(text)
-        if self.repos and "github.com/" in s_text:
+        if self.repos and "github.com/" in s_text.lower():
             for m in _REPO_LINK_RE.findall(s_text):
                 k = repo_key(m)
-                if k in self.repos:
-                    out.append({"rule": "repo_link", "repo": k, "bench": self.repos[k]})
+                kn = k.split("/")[-1] if k else ""
+                if k in self.repos or kn in self.repo_name_bench:
+                    out.append({"rule": "repo_link", "repo": k, "bench": self.repos.get(k) or self.repo_name_bench[kn]})
         cnt = defaultdict(int)
         by_get = self.by.get
         for s in self._query_shingles(s_text):

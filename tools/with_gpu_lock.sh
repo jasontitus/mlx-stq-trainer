@@ -26,7 +26,9 @@ owner="train:mlxtrainer-$job:$attempt:$$"
 log() { echo "$(date '+%F %T') [with_gpu_lock $owner] $*" >&2; }
 holder_name() { /bin/bash "$L" status | head -1 | awk '{print $1}' || true; }
 group_alive() { pgrep -g "$1" >/dev/null 2>&1; }
-others_in_group() { pgrep -g $$ 2>/dev/null | grep -vx "$$" || true; }
+others_in_group() {
+  perl -e 'my ($ldr, $pp) = (shift, getppid()); open(my $fh, "-|", "pgrep", "-g", $ldr) or exit 0; while (<$fh>) { chomp; print "$_\n" if $_ ne $ldr && $_ ne $$ && $_ ne $pp; }' "$$" 2>/dev/null || true
+}
 
 last_seen=""
 break_if_dead_ours() {
@@ -73,13 +75,16 @@ arc=0
 wait "$acq" || arc=$?
 acq=0
 [ "$arc" = 0 ] && [ "$(holder_name)" = "$owner" ] || { log "acquire failed (rc $arc)"; exit 1; }
-log "acquired; load1 $(sysctl -n vm.loadavg | awk '{print $2}')"
+log "acquired; load1 $(sysctl -n vm.loadavg 2>/dev/null | awk '{print $2}' || echo n/a)"
 running=1
 rc=0
 # keep the host awake for the life of the job (laptops idle-sleep mid-run: vakarismb 2026-10-31 12:25); caffeinate
-# lives in our process group, so cleanup ends it with the job. -s only holds on AC power: long laptop runs need AC + lid open.
-caffeinate -i -s -w $$ &
+# watches the job PID directly so it exits cleanly when the job ends, and lives in our process group for cleanup.
 "$@" &
-wait $! || rc=$?
+jpid=$!
+if command -v caffeinate >/dev/null 2>&1; then
+  caffeinate -i -s -w "$jpid" &
+fi
+wait "$jpid" || rc=$?
 log "job exit $rc"
 exit "$rc"

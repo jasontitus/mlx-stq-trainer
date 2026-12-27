@@ -85,6 +85,7 @@ class LoopSpec:
     coda_lora_layers: int | None = None  # None = all coda layers; >= 0 = first N coda layers (rest stay frozen base)
     b_init_scale: float = 0.0  # 0 = legacy 1e-3; > 0 (e.g. 8.0 for --sushi-compat) -> b std = b_init_scale / sqrt(r)
     delta_rms_match: bool = False  # True = rms_match(delta, stop_gradient(af)) gated by tanh(gm)
+    horizon_cond: bool = False  # True = horizon-conditioned entry.horizon.p{q}_r{rem}.{gs,gm} gates
 
     @property
     def core(self):
@@ -124,12 +125,14 @@ class LoopSpec:
             d.pop("b_init_scale", None)
         if not d.get("delta_rms_match"):
             d.pop("delta_rms_match", None)
+        if not d.get("horizon_cond"):
+            d.pop("horizon_cond", None)
         return d
 
     @classmethod
     def from_json(cls, d):
         keys = ("core_start", "core_end", "passes", "lora_mode", "entry_rank", "seed", "lora_rank",
-                "coda_lora_layers", "b_init_scale", "delta_rms_match")
+                "coda_lora_layers", "b_init_scale", "delta_rms_match", "horizon_cond")
         return cls(**{k: d[k] for k in keys if k in d})
 
 
@@ -366,12 +369,16 @@ def init_loop(spec, lora, hidden, hc_mult=4, *, weights=None, coda=(), sites=blo
 
 
 def loop_to_tensors(loop):
-    """{flat key: fp32 numpy}: loop.entry.p<q>.<gs|gm|a|b>, (separate) loop.p<q>.<adapter key>, (stem)
-    loop.core.<adapter key> / loop.coda.<adapter key>."""
+    """{flat key: fp32 numpy}: loop.entry.p<q>.<gs|gm|a|b>, optional loop.entry.horizon.p<q>_r<rem>.<gs|gm>,
+    (separate) loop.p<q>.<adapter key>, (stem) loop.core.<adapter key> / loop.coda.<adapter key>."""
     out = {}
     for q, e in loop["entry"].items():
         for k in ENTRY_NAMES:
             out[f"loop.entry.p{int(q)}.{k}"] = np.array(e[k], np.float32)
+    for key, h in (loop.get("entry_horizon") or {}).items():
+        tag = f"p{int(key[0])}_r{int(key[1])}" if isinstance(key, tuple) else str(key)
+        for k in ("gs", "gm"):
+            out[f"loop.entry.horizon.{tag}.{k}"] = np.array(h[k], np.float32)
     for q, d in (loop.get("lora") or {}).items():
         for k, v in T.lora_to_tensors(d).items():
             out[f"loop.p{int(q)}.{k}"] = v
@@ -410,6 +417,28 @@ def tensors_to_loop(tensors, spec, sites=None):
     for q in range(1, int(spec.passes)):
         entry[q] = {k: mx.array(tensors[f"loop.entry.p{q}.{k}"]) for k in ENTRY_NAMES}
     loop = {"entry": entry}
+    h_pre = "loop.entry.horizon."
+    h_keys = [k for k in tensors if k.startswith(h_pre)]
+    if h_keys or getattr(spec, "horizon_cond", False):
+        if not h_keys:
+            raise ValueError(f"spec.horizon_cond=True without {h_pre}* tensors")
+        hc, hidden = entry[1]["gs"].shape
+        horizon = {}
+        for k in sorted(h_keys):
+            rest = k[len(h_pre):].split(".")
+            if len(rest) != 2 or rest[1] not in ("gs", "gm") or not rest[0].startswith("p") or "_r" not in rest[0]:
+                raise ValueError(f"invalid horizon tensor key {k!r}")
+            qs, rs = rest[0][1:].split("_r", 1)
+            if not (qs.isdigit() and rs.isdigit() and 1 <= int(qs) < int(spec.passes)):
+                raise ValueError(f"invalid horizon pass/remaining key {k!r}")
+            arr = tensors[k]
+            if tuple(arr.shape) not in ((hc, 1), (hc, hidden)):
+                raise ValueError(f"invalid horizon tensor shape {arr.shape} for {k!r}")
+            pair = (int(qs), int(rs))
+            horizon.setdefault(pair, {})[rest[1]] = mx.array(arr)
+        if any(set(v) != {"gs", "gm"} for v in horizon.values()):
+            raise ValueError("incomplete horizon (gs, gm) pair in loop tensors")
+        loop["entry_horizon"] = horizon
     if spec.lora_mode == "separate":
         loop["lora"] = {}
         for q in range(1, int(spec.passes)):
@@ -538,6 +567,8 @@ def clip_and_adam_groups(params, grads_sum, n_div, opt, *, lr_of, group_of=None,
         raise FloatingPointError("non-finite gradient; optimizer not updated")
     raw = dict(g)
     total = math.sqrt(sum(float(np.sum(g[k] * g[k], dtype=np.float32)) for k in active_keys))
+    if not math.isfinite(total):
+        raise FloatingPointError("non-finite gradient norm; optimizer not updated")
     grp = (lambda k: None) if group_of is None else group_of
     scales, group_norms, active_groups = {}, {}, set()
     for gk in sorted({grp(k) for k in keys}, key=str):
@@ -555,6 +586,8 @@ def clip_and_adam_groups(params, grads_sum, n_div, opt, *, lr_of, group_of=None,
     clip_scale_loop = scales.get(True) if True in active_groups else (min(loop_scales) if loop_scales else None)
     t = opt["t"] + 1
     new = {}
+    new_m = dict(opt["m"])
+    new_v = dict(opt["v"])
     for k in keys:
         if is_froz(k):
             new[k] = params[k].copy()
@@ -564,14 +597,14 @@ def clip_and_adam_groups(params, grads_sum, n_div, opt, *, lr_of, group_of=None,
         c1 = np.float32(lr_of(k)) / (np.float32(1) - np.float32(b1) ** np.float32(tk))
         m = opt["m"][k] * np.float32(b1) + np.float32(1 - b1) * g[k]
         v = opt["v"][k] * np.float32(b2) + np.float32(1 - b2) * (g[k] * g[k])
-        opt["m"][k], opt["v"][k] = m.astype(np.float32), v.astype(np.float32)
+        new_m[k], new_v[k] = m.astype(np.float32), v.astype(np.float32)
         new[k] = (params[k] - (c1 * m) / (np.sqrt(v) * c2 + np.float32(eps))).astype(np.float32)
         wd = 0.0 if wd_of is None else float(wd_of(k))
         if wd > 0:
             new[k] = (new[k] - np.float32(lr_of(k) * wd) * params[k]).astype(np.float32)
         if not np.isfinite(new[k]).all():
             raise FloatingPointError(f"non-finite updated parameter {k}")
-    opt["t"] = t
+    opt["m"], opt["v"], opt["t"] = new_m, new_v, t
     sq = {is_l: math.sqrt(sum(float(np.sum(raw[k] * raw[k], dtype=np.float32)) for k in active_keys
                               if is_loop_key(k) == is_l))
           for is_l in (False, True)}

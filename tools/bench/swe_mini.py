@@ -330,7 +330,7 @@ def _set_stale_report_aside(log_dir: Path, patch: str, image: str | None) -> boo
     same_patch = ran.exists() and ran.read_bytes() == patch.encode(errors="surrogatepass")
     if same_patch and (image is None or not on.exists() or on.read_text() == image):
         return True
-    aside = log_dir.with_name(f"{log_dir.name}.stale-{time.strftime('%Y%m%d-%H%M%S')}")
+    aside = log_dir.with_name(f"{log_dir.name}.stale-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{time.time_ns() % 1000000}")
     log_dir.rename(aside)
     print(f"{log_dir.name}: the report there is of another {'image' if same_patch else 'patch'}; grading again "
           f"(old logs: {aside})", flush=True)
@@ -393,6 +393,8 @@ def cmd_validate(a):
     runs = {}
     if runs_f.exists():
         for x in runs_f.read_text().splitlines():
+            if not x.strip():
+                continue
             r = json.loads(x)
             runs[(r["instance_id"], r["kind"])] = r
     lock = threading.Lock()
@@ -679,11 +681,15 @@ def cmd_run(a):
     sc = scaffold(a.step_limit)
     h = scaffold_hash(sc, sampling)
     res_f = out / "results.jsonl"
-    done = {json.loads(x)["instance_id"] for x in res_f.read_text().splitlines()} if res_f.exists() else set()
+    done = {json.loads(x)["instance_id"] for x in res_f.read_text().splitlines() if x.strip()} if res_f.exists() else set()
     pending = [i for i in ids if i not in done]
     prev = sorted(out.glob("config.*.json"))
-    if prev and json.loads(prev[-1].read_text()).get("scaffold_hash") != h:
-        raise SystemExit(f"{out} was started with a different scaffold/sampling (hash != {h}); use a new --out")
+    if prev:
+        prev_cfg = json.loads(prev[-1].read_text())
+        if prev_cfg.get("scaffold_hash") != h:
+            raise SystemExit(f"{out} was started with a different scaffold/sampling (hash != {h}); use a new --out")
+        if prev_cfg.get("arm") not in (None, a.arm):
+            raise SystemExit(f"{out} was started with arm {prev_cfg.get('arm')!r}, now {a.arm!r}; use a new --out")
     if pending:
         if (miss := preflight_images(pending)):
             raise SystemExit(f"arm64 instance images missing for {miss}; run `build` first")
@@ -719,7 +725,11 @@ def cmd_grade(a):
         raise SystemExit(f"no such --ids file: {a.ids}")
     out = Path(a.out).resolve()
     os.chdir(out)
-    results = [json.loads(x) for x in (out / "results.jsonl").read_text().splitlines()]
+    results = [json.loads(x) for x in (out / "results.jsonl").read_text().splitlines() if x.strip()]
+    valid_id_list = list(dict.fromkeys(read_ids(a.ids))) if a.ids and Path(a.ids).exists() else None
+    if valid_id_list is not None:
+        want_ids = set(valid_id_list)
+        results = [r for r in results if r["instance_id"] in want_ids]
     insts = {x["instance_id"]: x for x in load_instances(a.dataset)}
     arm = results[0]["arm"] if results else a.arm
     run_id = "swe_mini_" + re.sub(r"[^A-Za-z0-9_.-]", "_", arm)
@@ -742,7 +752,7 @@ def cmd_grade(a):
 
     with ThreadPoolExecutor(max_workers=min(a.grade_workers, MAX_WORKERS)) as ex:
         list(ex.map(one, results))
-    n_valid = len(read_ids(a.ids)) if a.ids and Path(a.ids).exists() else len(results)
+    n_valid = len(valid_id_list) if valid_id_list is not None else len(results)
     summ = summarize(results, grades, n_valid)
     summ["run_id"] = run_id
     (out / "summary.json").write_text(json.dumps(summ, indent=1) + "\n")

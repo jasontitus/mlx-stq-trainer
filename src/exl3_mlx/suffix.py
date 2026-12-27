@@ -134,6 +134,8 @@ def row_head_tokens(h, pre, norm_weight, eps, input_ids, loss_start, head, token
     scale = np.asarray(token_scale_fn(nll_np), np.float32)
     if scale.shape != nll_np.shape:
         raise ValueError("token scale must be one fp32 value per supervised token")
+    if not np.any(scale):
+        return nll_np, total, mx.zeros_like(h), mx.zeros_like(pre), scale
     drows = chunked_nll_backward(rows, head, targets, scale, chunk=chunk)
     dhidden = mx.concatenate([mx.zeros((loss_start - 1, *hidden.shape[1:]), dtype=hidden.dtype), drows], axis=0)
     _, (dh, dpre) = mx.vjp(lambda a, b: final_collapse(a, b, norm_weight, eps), [h, pre], [dhidden])

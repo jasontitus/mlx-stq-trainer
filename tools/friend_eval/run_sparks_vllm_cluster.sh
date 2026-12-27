@@ -21,9 +21,9 @@ MODEL_DIR="${HF_MODEL_DIR:-$HOME/.cache/dsv41_fullres/DeepSeek-V4.1-Flash-1017}"
 EVAL_ARGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
-    --sparks)     SPARKS_CSV="$2"; shift 2 ;;
-    --iface)      IFACE="$2"; shift 2 ;;
-    --model-dir)  MODEL_DIR="$2"; shift 2 ;;
+    --sparks)     [ $# -ge 2 ] || { echo "FATAL: missing value for $1" >&2; exit 2; }; SPARKS_CSV="$2"; shift 2 ;;
+    --iface)      [ $# -ge 2 ] || { echo "FATAL: missing value for $1" >&2; exit 2; }; IFACE="$2"; shift 2 ;;
+    --model-dir)  [ $# -ge 2 ] || { echo "FATAL: missing value for $1" >&2; exit 2; }; MODEL_DIR="$2"; shift 2 ;;
     --shared-fs)  SHARED_FS="1"; shift ;;
     --)           shift; EVAL_ARGS+=("$@"); break ;;
     *)            EVAL_ARGS+=("$1"); shift ;;
@@ -32,10 +32,14 @@ done
 [ "${#EVAL_ARGS[@]}" -gt 0 ] || EVAL_ARGS=("2-3")
 
 log() { echo "$(date '+%F %T') [sparks-vllm] $*"; }
+sq() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
 
 VLLM_LOOP_SRC="$KIT_DIR/vllm_loop"
 [ -d "$VLLM_LOOP_SRC" ] || VLLM_LOOP_SRC="$(cd "$KIT_DIR/../../vllm_loop" 2>/dev/null && pwd || true)"
 [ -d "$VLLM_LOOP_SRC" ] || { echo "FATAL: vllm_loop plugin directory not found!" >&2; exit 2; }
+KIT_DIR_SQ="$(sq "$KIT_DIR")"
+VLLM_LOOP_SQ="$(sq "$VLLM_LOOP_SRC")"
+MODEL_DIR_SQ="$(sq "$MODEL_DIR")"
 
 # Node setup script: installs/reuses vLLM + Ray (aarch64 cu130 aware), assembles CUDA_HOME >= 12.9
 # with unversioned libcudart.so for FlashInfer/DeepGEMM SM120/SM121 JIT, and installs dsv41_loop!
@@ -215,14 +219,14 @@ if [ -n "$SPARKS_CSV" ]; then
   for w in "${NODES[@]:1}"; do
     log "Syncing kit + installing vLLM & dsv41_loop plugin on Spark worker $w..."
     if [ "$SHARED_FS" != "1" ]; then
-      ssh -o BatchMode=yes "$w" "mkdir -p '$KIT_DIR'"
+      ssh -o BatchMode=yes "$w" "mkdir -p $KIT_DIR_SQ"
       rsync -rlDz --exclude 'results' --exclude '.venv' --exclude '.cuda_home_dir' "$KIT_DIR/" "$w:$KIT_DIR/"
       if [ "$VLLM_LOOP_SRC" != "$KIT_DIR/vllm_loop" ]; then
-        ssh -o BatchMode=yes "$w" "mkdir -p '$VLLM_LOOP_SRC'"
+        ssh -o BatchMode=yes "$w" "mkdir -p $VLLM_LOOP_SQ"
         rsync -rlDz "$VLLM_LOOP_SRC/" "$w:$VLLM_LOOP_SRC/"
       fi
     fi
-    ssh -o BatchMode=yes "$w" "rm -f '$KIT_DIR/.active_venv'; bash -s -- '$KIT_DIR' '$VLLM_LOOP_SRC' '0'" <<< "$NODE_SETUP_SH"
+    ssh -o BatchMode=yes "$w" "rm -f $KIT_DIR_SQ/.active_venv; bash -s -- $KIT_DIR_SQ $VLLM_LOOP_SQ '0'" <<< "$NODE_SETUP_SH"
   done
 
   # Download 476 GB model ONCE on head Spark (avoids HF HTTP 429 rate limits!), then fast-sync over 200GbE QSFP!
@@ -236,8 +240,8 @@ PY
   if [ "$SHARED_FS" != "1" ]; then
     for w in "${NODES[@]:1}"; do
       log "Syncing $MODEL_DIR -> Spark worker $w over high-speed LAN..."
-      ssh -o BatchMode=yes "$w" "mkdir -p '$MODEL_DIR'"
-      rsync -rlW --inplace --info=progress2 "$MODEL_DIR/" "$w:$MODEL_DIR/"
+      ssh -o BatchMode=yes "$w" "mkdir -p $MODEL_DIR_SQ"
+      rsync -rLtW --partial-dir=.rsync-partial --exclude .cache --info=progress2 "$MODEL_DIR/" "$w:$MODEL_DIR/"
     done
   fi
 
@@ -248,18 +252,21 @@ PY
   LIBRARY_PATH="$CUDA_HOME_PATH/lib64:$CUDA_HOME_PATH/targets/sbsa-linux/lib:${LIBRARY_PATH:-}" \
   LD_LIBRARY_PATH="$CUDA_HOME_PATH/lib64:$CUDA_HOME_PATH/targets/sbsa-linux/lib:${LD_LIBRARY_PATH:-}" \
   NCCL_SOCKET_IFNAME="$FAST_NIC" GLOO_SOCKET_IFNAME="$FAST_NIC" TP_SOCKET_IFNAME="$FAST_NIC" \
-    "$ACTIVE_VENV/bin/ray" start --head --node-ip-address="$HEAD_IP" --port=6379 --num-gpus=1
+    "$ACTIVE_VENV/bin/ray" start --head --node-ip-address="$HEAD_IP" --port=6379 --dashboard-host=127.0.0.1 --num-gpus=1
 
+  FAST_NIC_SQ="$(sq "$FAST_NIC")"
+  HEAD_ADDR_SQ="$(sq "$HEAD_IP:6379")"
   for w in "${NODES[@]:1}"; do
     WIP="$(resolve_ipv4 "$w")"
+    WIP_SQ="$(sq "$WIP")"
     ssh -o BatchMode=yes "$w" "
-      AV=\$(cat '$KIT_DIR/.active_venv'); CH=\$(cat '$KIT_DIR/.cuda_home')
+      AV=\$(cat $KIT_DIR_SQ/.active_venv); CH=\$(cat $KIT_DIR_SQ/.cuda_home)
       export CUDA_HOME=\"\$CH\" CUDA_PATH=\"\$CH\" PATH=\"\$CH/bin:\$AV/bin:\$PATH\"
       export LIBRARY_PATH=\"\$CH/lib64:\$CH/targets/sbsa-linux/lib:\${LIBRARY_PATH:-}\"
       export LD_LIBRARY_PATH=\"\$CH/lib64:\$CH/targets/sbsa-linux/lib:\${LD_LIBRARY_PATH:-}\"
-      export NCCL_SOCKET_IFNAME='$FAST_NIC' GLOO_SOCKET_IFNAME='$FAST_NIC' TP_SOCKET_IFNAME='$FAST_NIC'
+      export NCCL_SOCKET_IFNAME=$FAST_NIC_SQ GLOO_SOCKET_IFNAME=$FAST_NIC_SQ TP_SOCKET_IFNAME=$FAST_NIC_SQ
       \"\$AV/bin/ray\" stop --force >/dev/null 2>&1 || true
-      \"\$AV/bin/ray\" start --address='$HEAD_IP:6379' --node-ip-address='$WIP' --num-gpus=1
+      \"\$AV/bin/ray\" start --address=$HEAD_ADDR_SQ --node-ip-address=$WIP_SQ --dashboard-host=127.0.0.1 --num-gpus=1
     "
   done
   sleep 5
@@ -284,11 +291,17 @@ for n in ray.nodes():
 PY
     )
     for wip in $REMOTE_IPS; do
-      if ssh -o BatchMode=yes -o ConnectTimeout=5 "$wip" "test ! -d '$KIT_DIR/adapters'" 2>/dev/null; then
+      if ssh -o BatchMode=yes -o ConnectTimeout=5 "$wip" "mkdir -p $KIT_DIR_SQ" 2>/dev/null; then
         log "Syncing kit & installing dsv41_loop on Ray worker $wip..."
-        ssh -o BatchMode=yes "$wip" "mkdir -p '$KIT_DIR'"
-        rsync -rlDz --exclude 'results' --exclude '.venv' --exclude '.cuda_home_dir' "$KIT_DIR/" "$wip:$KIT_DIR/"
-        ssh -o BatchMode=yes "$wip" "bash -s -- '$KIT_DIR' '$KIT_DIR/vllm_loop' '1'" <<< "$NODE_SETUP_SH" || true
+        if [ "$SHARED_FS" != "1" ]; then
+          rsync -rlDz --exclude 'results' --exclude '.venv' --exclude '.cuda_home_dir' "$KIT_DIR/" "$wip:$KIT_DIR/"
+          if [ "$VLLM_LOOP_SRC" != "$KIT_DIR/vllm_loop" ]; then
+            ssh -o BatchMode=yes "$wip" "mkdir -p $VLLM_LOOP_SQ"
+            rsync -rlDz "$VLLM_LOOP_SRC/" "$wip:$VLLM_LOOP_SRC/"
+          fi
+        fi
+        ssh -o BatchMode=yes "$wip" "bash -s -- $KIT_DIR_SQ $VLLM_LOOP_SQ '1'" <<< "$NODE_SETUP_SH" \
+          || { echo "FATAL: failed to set up dsv41_loop on Ray worker $wip" >&2; exit 2; }
       fi
     done
     # The workers read the model from their own disks: run_friend_eval copies it to those that lack it

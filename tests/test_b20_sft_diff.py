@@ -16,6 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 import b20_r0_train as B  # noqa: E402
 from exl3_mlx import stqtrain as T  # noqa: E402
 
+if not Path(B.DDIFF_DEFAULT).is_file():
+    pytest.skip(f"requires external {B.DDIFF_DEFAULT}", allow_module_level=True)
 DD = B.load_ddiff(B.DDIFF_DEFAULT)
 
 

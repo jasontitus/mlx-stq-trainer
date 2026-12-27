@@ -84,7 +84,7 @@ def main(argv=None) -> None:
     ]:
         f = broot / fn
         if f.exists():
-            subsets[name] = f.read_text().split()
+            subsets[name] = list(dict.fromkeys(f.read_text().split()))
 
     # per arm: its rows, and the (seconds, tokens) of its batches, or None once the time of one of them is not known
     merged: dict[tuple[str, str, str], tuple[dict[str, dict], Optional[tuple[float, int]]]] = {}
@@ -96,14 +96,21 @@ def main(argv=None) -> None:
         rf = pathlib.Path(rpath)
         rows, metrics = load_jsonl(rf), {}
         sf = rf.parent / "subsets_summary.json"
+        bm = rf.parent / "batch_meta.json"
         if sf.exists():
             metrics = json.loads(sf.read_text()).get("_batch_metrics") or {}
+        elif bm.exists():
+            metrics = json.loads(bm.read_text()) or {}
         wall, tokens = metrics.get("batch_wall_s"), metrics.get("batch_tokens")
         if tokens is None:  # before 2026-12-26: right for an arm that ran in one go
             tokens = sum(int(r.get("completion_tokens") or 0) for r in rows.values())
         key = (label, host_hw, eng)
         prev_rows, prev = merged.get(key, ({}, (0.0, 0)))
-        merged[key] = ({**prev_rows, **rows}, (prev[0] + wall, prev[1] + tokens) if wall and prev else None)
+        overlap = bool(set(prev_rows) & set(rows))
+        merged[key] = (
+            {**prev_rows, **rows},
+            (prev[0] + wall, prev[1] + tokens) if (wall and prev and not overlap) else None,
+        )
     runs = [(k[0], k[1], k[2], v[0], v[1]) for k, v in merged.items()]
 
     board = {}

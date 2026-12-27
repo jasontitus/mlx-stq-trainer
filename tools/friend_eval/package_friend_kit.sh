@@ -70,7 +70,7 @@ done
 # Copy R5-A@300, R5-A@250, and R4-B'@200 adapters (~135 MiB FP32 each) & scrub local paths
 scrub_adapter_dir() {
   python3 - "$1" "$2" "$3" <<'PY'
-import json, pathlib, re, sys
+import hashlib, json, pathlib, re, struct, sys
 root, run_name, step = pathlib.Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
 def scrub(obj):
     if isinstance(obj, dict):
@@ -78,10 +78,36 @@ def scrub(obj):
     if isinstance(obj, list):
         return [scrub(x) for x in obj]
     if isinstance(obj, str):
-        return re.sub(r"/Volumes/Mover[^\"\n]*", f"{run_name}/step-{step:06d}", obj)
+        s = re.sub(r"/Volumes/Mover[^\"\n]*", f"{run_name}/step-{step:06d}", obj)
+        return re.sub(r"/Users/[^\"\n]*", f"{run_name}/step-{step:06d}", s)
     return obj
+st_hashes = {}
+for p in root.rglob("*.safetensors"):
+    raw = p.read_bytes()
+    if len(raw) >= 8:
+        hlen = struct.unpack("<Q", raw[:8])[0]
+        hdr_bytes = raw[8 : 8 + hlen]
+        if b"/Volumes/Mover" in hdr_bytes or b"/Users/" in hdr_bytes:
+            hdr = scrub(json.loads(hdr_bytes.decode("utf-8")))
+            new_hdr = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
+            new_hdr += b" " * ((8 - len(new_hdr) % 8) % 8)
+            raw = struct.pack("<Q", len(new_hdr)) + new_hdr + raw[8 + hlen :]
+            p.write_bytes(raw)
+    st_hashes[p.relative_to(root).as_posix()] = hashlib.sha256(raw).hexdigest()
 for p in root.rglob("*.json"):
     d = scrub(json.loads(p.read_text()))
+    rel = p.relative_to(root).as_posix()
+    if rel == "loop.json" and isinstance(d, dict):
+        if "entry.safetensors" in st_hashes and "entry_sha256" in d:
+            d["entry_sha256"] = st_hashes["entry.safetensors"]
+        for part, info in (d.get("adapters") or {}).items():
+            st_key = f"{part}/adapter.safetensors"
+            if isinstance(info, dict) and st_key in st_hashes and "adapter_sha256" in info:
+                info["adapter_sha256"] = st_hashes[st_key]
+    elif p.name == "adapter_config.json" and isinstance(d, dict):
+        st_key = (p.parent / "adapter.safetensors").relative_to(root).as_posix()
+        if st_key in st_hashes and "adapter_sha256" in d:
+            d["adapter_sha256"] = st_hashes[st_key]
     p.write_text(json.dumps(d, indent=2) + "\n")
 PY
 }
@@ -98,13 +124,14 @@ if [ -f "$R5/m5_exports/r4bp/step-000200/loop.json" ]; then
   scrub_adapter_dir "$STAGE/adapters/r4bp-000200" "r4bp_stq" "200"
 fi
 
-# Strip macOS extended attributes & verify zero secrets or workstation paths
+# Strip macOS extended attributes & verify zero secrets or workstation paths (including inside binary headers!)
 xattr -cr "$STAGE" 2>/dev/null || true
 PRIV_HF_ORG="$(cut -d/ -f1 "$R5/hf_cache_repo.txt" 2>/dev/null || echo "__NONE__")"
 SCAN_PAT="hf_[A-Za-z0-9]{20,}|rpa_[A-Za-z0-9]{20,}|${PRIV_HF_ORG}|/Volumes/Mover"
-if grep -rnIE "$SCAN_PAT" "$STAGE" >/dev/null 2>&1; then
+if grep -rnalE "$SCAN_PAT" "$STAGE" >/dev/null 2>&1 || grep -rnalE --exclude-dir=bin "/Users/" "$STAGE" >/dev/null 2>&1; then
   echo "FATAL: secret/path scan tripped on $STAGE!" >&2
-  grep -rnIE "$SCAN_PAT" "$STAGE" >&2 || true
+  grep -rnalE "$SCAN_PAT" "$STAGE" >&2 || true
+  grep -rnalE --exclude-dir=bin "/Users/" "$STAGE" >&2 || true
   exit 3
 fi
 

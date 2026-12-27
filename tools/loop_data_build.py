@@ -56,21 +56,44 @@ def load_table(path):
 
 
 def split_think(text):
-    """'<think>r</think>a' or 'r</think>a' -> (r, a); no </think> -> (None, text)."""
+    """'<think>r</think>a' or 'r</think>a' -> (r_or_None, a); truncated '<think>...' without </think> -> (None, '');
+    no </think> -> (None, text)."""
     text = str(text or "")
     if THINK_END not in text:
+        if "<think>" in text:
+            return None, ""
         return None, text.strip()
     r, a = text.split(THINK_END, 1)
-    return r.replace("<think>", "", 1).strip(), a.strip()
+    r = r.replace("<think>", "", 1).strip()
+    a = a.strip()
+    if "<think>" in r or THINK_END in r or "<think>" in a or THINK_END in a:
+        return None, ""
+    return (r or None), a
+
+
+def _clean_reasoning(val):
+    if not val:
+        return None, True
+    s = str(val).strip()
+    if s.startswith("<think>") and s.endswith(THINK_END):
+        s = s[len("<think>") : -len(THINK_END)].strip()
+    if "<think>" in s or THINK_END in s:
+        return None, False
+    return (s or None), True
 
 
 def first_user(messages):
     return next((m.get("content") for m in messages if isinstance(m, dict) and m.get("role") == "user"), None)
 
 
+def all_user_texts(messages):
+    return [str(m.get("content")) for m in messages if isinstance(m, dict) and m.get("role") == "user" and m.get("content")]
+
+
 def conversation_item(r, i, **extra):
     msgs = r["messages"]
-    return {"src_id": str(r.get("id", i)), "prompt": first_user(msgs), "messages": msgs, "tools": r.get("tools"),
+    return {"src_id": str(r.get("id", i)), "prompt": first_user(msgs), "user_prompts": all_user_texts(msgs),
+            "messages": msgs, "tools": r.get("tools"),
             "effort": r.get("effort"), "has_reasoning": any(isinstance(m, dict) and m.get("role") == "assistant" and
                                                             (m.get("reasoning_content") or m.get("reasoning"))
                                                             for m in msgs), **extra}
@@ -88,8 +111,14 @@ def items_from(kind, rows, stats=None):
         elif kind == "luvette":
             if r.get("verified") is False:
                 continue
-            out.append({"src_id": str(r.get("id", i)), "prompt": r.get("prompt"), "answer": r.get("response"),
-                        "reasoning": r.get("reasoning") or None})
+            ans = str(r.get("response") or "")
+            if "<think>" in ans or THINK_END in ans:
+                continue
+            reas, ok = _clean_reasoning(r.get("reasoning"))
+            if not ok:
+                continue
+            out.append({"src_id": str(r.get("id", i)), "prompt": r.get("prompt"), "answer": ans,
+                        "reasoning": reas})
         elif kind == "agent":
             if r.get("split") != "train":  # heldout rows are the eval set; anything else is not training data
                 if stats is not None:
@@ -105,8 +134,14 @@ def items_from(kind, rows, stats=None):
             prompt = r.get("prompt")
             answer = r.get("answer", r.get("response"))
             reasoning = r.get("reasoning", r.get("reasoning_content"))
-            if reasoning is None and answer is not None and THINK_END in str(answer):
+            if reasoning is not None:
+                reasoning, ok = _clean_reasoning(reasoning)
+                if not ok:
+                    continue
+            if reasoning is None and answer is not None and (THINK_END in str(answer) or "<think>" in str(answer)):
                 reasoning, answer = split_think(answer)
+            if answer is not None and ("<think>" in str(answer) or THINK_END in str(answer)):
+                continue
             out.append({"src_id": str(r.get("id", i)), "prompt": prompt, "answer": answer,
                         "reasoning": None if kind == "ret" else (reasoning or None), "effort": r.get("effort")})
     return [x for x in out if "messages" in x or (x["prompt"] and x["answer"])]
@@ -144,6 +179,28 @@ def norm(text):
     return re.sub(r"\s+", " ", str(text)).strip().lower()
 
 
+_EFFORT_HDR_RE = re.compile(r"^reasoning effort:\s*\d+\s*\([^)]*\)\s*", re.IGNORECASE)
+
+
+def _excluded_prompt_norm(enc, it: dict) -> str:
+    if it.get("prompt_text"):
+        return norm(it["prompt_text"])
+    ids = it["input_ids"]
+    ls = it.get("loss_start")
+    prefix_ids = ids[: int(ls)] if isinstance(ls, int) and 0 < ls <= len(ids) else ids
+    txt = enc.decode(prefix_ids, skip_special_tokens=True)
+    txt = _EFFORT_HDR_RE.sub("", txt.lstrip())
+    return norm(txt)
+
+
+def _is_prompt_banned(nprompt: str, banned: set[str], banned_long: list[str]) -> bool:
+    if not nprompt:
+        return False
+    if nprompt in banned:
+        return True
+    return any((len(nprompt) > 40 and nprompt in b) or b in nprompt for b in banned_long)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tokenizer", required=True)
@@ -169,7 +226,9 @@ def main():
         for line in Path(f).read_text().split("\n"):
             if line.strip():
                 it = json.loads(line)
-                banned.add(norm(it.get("prompt_text") or enc.decode(it["input_ids"], skip_special_tokens=True)))
+                bp = _excluded_prompt_norm(enc, it)
+                if bp:
+                    banned.add(bp)
                 if it.get("task_id"):
                     banned_tasks.add(str(it["task_id"]))
     banned_long = [b for b in banned if len(b) > 40]
@@ -189,9 +248,9 @@ def main():
             if verified is not None and kind in ("jackrong", "traces") and it["src_id"] not in verified:
                 stats["dropped_unverified"] += 1
                 continue
-            nprompt = norm(it["prompt"]) if (banned and it["prompt"]) else ""
-            if (it.get("task_id") is not None and str(it["task_id"]) in banned_tasks) or (
-                nprompt and (nprompt in banned or any(nprompt in b or b in nprompt for b in banned_long))
+            cand_prompts = [norm(u) for u in (it.get("user_prompts") or ([it["prompt"]] if it.get("prompt") else []))] if banned else []
+            if (it.get("task_id") is not None and str(it["task_id"]) in banned_tasks) or any(
+                _is_prompt_banned(nprompt, banned, banned_long) for nprompt in cand_prompts
             ):
                 stats["dropped_excluded"] += 1
                 continue

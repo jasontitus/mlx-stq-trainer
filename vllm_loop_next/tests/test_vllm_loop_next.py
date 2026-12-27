@@ -55,13 +55,12 @@ from dsv41_loop.math_ops import (  # noqa: E402
     copy_swa_cache_slots,
     dequant_block32_fp8_ue8m0,
     entry_apply,
-    resolve_entry_gates,
     fold_wo_a_into_wo_b_lora,
     load_halt_head,
     load_loop_bundle,
     loop_cd,
     loop_cd_per_token,
-    lora_addmm_masked,
+    resolve_entry_gates,
 )
 from dsv41_loop.phase_gate import (  # noqa: E402
     DSV41_EOS_TOKEN_ID,
@@ -1237,3 +1236,117 @@ def test_native_1214_v1_real_export_contract():
     _, gs_t2, _, _ = resolve_entry_gates(bundle.entries, 1, 2, 3)
     _, gs_t3, _, _ = resolve_entry_gates(bundle.entries, 1, 3, 3)
     assert not torch.equal(gs_t2, gs_t3)
+
+
+def test_mixed_batch_per_token_horizon_gates_and_runtime_guards(tmp_path: Path):
+    """Verify per-token horizon gates, non-speculative async opt_lag, post-capture lock, 5D SWA copy, and SwiGLU limit=0.0."""
+    from dsv41_loop.math_ops import resolve_entry_gates_per_token
+    from dsv41_loop.sm121_tilelang import _swiglu_clamp_bf16
+
+    # 1. Mixed-batch per-token horizon conditioning (token 0 -> T=2 rem=0, token 1 -> T=3 rem=1 on pass p=1)
+    _write_synthetic_sushi_export(tmp_path / "exp_hmix", with_horizon=True, D=32, hc=4, r=8)
+    bundle = load_loop_bundle(tmp_path / "exp_hmix")
+    anchor = torch.randn(2, 4, 32, dtype=torch.bfloat16)
+    s_curr = torch.randn(2, 4, 32, dtype=torch.bfloat16)
+    row_td = torch.tensor([2, 3], dtype=torch.int32)
+    ew, gs_pt, gm_pt, z_pt = resolve_entry_gates_per_token(bundle.entries, 1, row_td, bundle.passes, 2)
+    assert z_pt is False and gs_pt.shape == (2, 4, 32) and gm_pt.shape == (2, 4, 32)
+    out_mixed = entry_apply(anchor, s_curr, gs_pt, gm_pt, ew.a, ew.b, zero_short_circuit=False)
+
+    _, gs_d2, gm_d2, _ = resolve_entry_gates(bundle.entries, 1, 2, bundle.passes)
+    _, gs_d3, gm_d3, _ = resolve_entry_gates(bundle.entries, 1, 3, bundle.passes)
+    out_d2 = entry_apply(anchor[:1], s_curr[:1], gs_d2, gm_d2, ew.a, ew.b, zero_short_circuit=False)
+    out_d3 = entry_apply(anchor[1:], s_curr[1:], gs_d3, gm_d3, ew.a, ew.b, zero_short_circuit=False)
+    assert torch.equal(out_mixed[0], out_d2[0])
+    assert torch.equal(out_mixed[1], out_d3[0])
+    assert not torch.equal(gs_pt[0], gs_pt[1])
+
+    # 2. Non-speculative --async-scheduling optimistic +1 lag must NOT read stale recycled think_end_id slot!
+    tr = PhaseGateTracker(
+        max_num_tokens=8,
+        server_max_depth=3,
+        default_phase_gate=True,
+        think_start_id=128821,
+        think_end_id=128822,
+        device=torch.device("cpu"),
+    )
+    tr.add_request("r1", 0, prefill_token_ids=[10, 128821])
+    # Prefill prompt [10, <think>] -> enters think phase (scanned=2)
+    tr.prepare_step(
+        req_ids=["r1"],
+        query_start_loc=[0, 2],
+        step_token_ids=None,
+        is_prefilling=[True],
+        committed_history_by_req={"r1": ([10, 128821, 55, 128822], 2)},
+        num_computed_prefill_tokens=[0],
+        num_draft_tokens_per_req=[0],
+    )
+    # Decode step under --async-scheduling: n_comp was optimistically bumped to 4 while slot [3] still holds
+    # stale `128822` (</think>) from a recycled request! `n_draft=0`, `q_len=1` -> opt_lag=1 -> safe_target=3!
+    plan = tr.prepare_step(
+        req_ids=["r1"],
+        query_start_loc=[0, 1],
+        step_token_ids=None,
+        is_prefilling=[False],
+        committed_history_by_req={"r1": ([10, 128821, 55, 128822], 4)},
+        num_draft_tokens_per_req=[0],
+    )
+    assert plan.step_max_depth == 3 and tr.row_target_depth[0].item() == 3
+
+    # 3. Post-CUDA-graph-capture buffer reallocation guard
+    tr.mark_graphs_captured()
+    with pytest.raises(RuntimeError, match="captured buffer capacity"):
+        tr.prepare_dummy_step(16)
+
+    # 4. 5D [2, num_blocks, page_size, heads, head_dim] KV-plane SWA slot copy (including num_blocks == page_size + non-contiguous inner strides)
+    src_5d = torch.arange(2 * 4 * 4 * 3 * 4, dtype=torch.bfloat16).reshape(2, 4, 4, 3, 4)[:, :, :, :2, :]
+    dst_5d = torch.zeros(2, 4, 4, 3, 4, dtype=torch.bfloat16)[:, :, :, :2, :]
+    assert not dst_5d.is_contiguous()
+    slots = torch.tensor([1, 9, 14, -1], dtype=torch.int64)
+    copy_swa_cache_slots(src_5d, dst_5d, slots, slots, page_size=4)
+    for s in (1, 9, 14):
+        blk, off = divmod(s, 4)
+        assert torch.equal(dst_5d[:, blk, off], src_5d[:, blk, off])
+    assert torch.count_nonzero(dst_5d[:, 0, 0]) == 0
+
+    # 5. _swiglu_clamp_bf16 with limit=0.0 must NOT zero out positive activations
+    gu = torch.tensor([[2.0, 3.0]], dtype=torch.bfloat16)
+    out_lim0 = _swiglu_clamp_bf16(gu, 0.0)
+    out_none = _swiglu_clamp_bf16(gu, None)
+    assert torch.equal(out_lim0, out_none) and float(out_lim0.item()) > 1.0
+
+    # 6. is_prefilling=None infers prefill from prompt_len > committed_len when step_token_ids is None
+    tr2 = PhaseGateTracker(
+        max_num_tokens=16,
+        server_max_depth=3,
+        default_phase_gate=True,
+        prefill_mode="token",
+        allow_dynamic_override=True,
+        think_start_id=128821,
+        think_end_id=128822,
+        device=torch.device("cpu"),
+    )
+    assert tr2.prepare_dummy_step(4).any_halt_active is True
+    tr2.add_request("rp", 0, prefill_token_ids=[10, 128821, 55])
+    p_pre = tr2.prepare_step(
+        req_ids=["rp"],
+        query_start_loc=[0, 3],
+        step_token_ids=None,
+        is_prefilling=None,
+        num_computed_prefill_tokens=[0],
+    )
+    assert p_pre.step_max_depth == 3 and tr2.row_target_depth[0].item() == 1 and tr2.row_target_depth[1].item() == 3
+
+    # 7. load_halt_head rejects unconsumed tensor keys and collapse='learned' without stream_weight
+    from safetensors.torch import save_file
+
+    hh_dir = tmp_path / "bad_hh"
+    hh_dir.mkdir()
+    save_file({"halt.weight": torch.ones(8), "halt.typo_bias": torch.zeros(1)}, str(hh_dir / "halt_head.safetensors"))
+    (hh_dir / "halt_head.json").write_text(json.dumps({"collapse": "pre_mix"}))
+    with pytest.raises(ValueError, match="unconsumed halt head tensor keys"):
+        load_halt_head(hh_dir)
+    save_file({"halt.weight": torch.ones(8)}, str(hh_dir / "halt_head.safetensors"))
+    (hh_dir / "halt_head.json").write_text(json.dumps({"collapse": "learned"}))
+    with pytest.raises(ValueError, match="requires stream_weight"):
+        load_halt_head(hh_dir)
